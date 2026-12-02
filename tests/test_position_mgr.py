@@ -311,6 +311,153 @@ class TestOpenPosition:
         clob.place_order.assert_any_call(token_id="yes_token", side="BUY", price=0.45, size=33.0, order_type="FAK")
         clob.place_order.assert_any_call(token_id="yes_token", side="BUY", price=0.49, size=30.0, order_type="FAK")
 
+    @pytest.mark.asyncio
+    async def test_no_cooldown_sleep_after_full_fill(self, db):
+        """Full fill on first attempt must break cleanly without trailing 0.5s cooldown sleep."""
+        from unittest.mock import patch
+
+        market = {
+            "market_id": "0xno_sleep_full",
+            "question": "Will BTC Up or Down - 5 Minutes?",
+            "category": "Crypto",
+            "yes_price": 0.45,
+            "no_price": 0.55,
+            "yes_volume_24h": 1000.0,
+            "total_volume": 5000.0,
+            "closes_at": int(time.time()) + 86400,
+            "last_scanned_at": int(time.time()),
+            "is_flagged": 0,
+            "flag_reason": None,
+            "last_seen_above_threshold": None,
+            "consecutive_cycles_above": 0,
+        }
+        await upsert_market(db, market)
+
+        config = _mock_config()
+        clob = AsyncMock()
+        clob.is_paper = True
+        clob.place_order = AsyncMock(return_value={"orderID": "ord_full_1", "status": "MATCHED", "sizeMatched": "33.0"})
+        clob.get_order_status = AsyncMock(return_value={"status": "FILLED", "orderID": "ord_full_1", "sizeMatched": "33.0", "price": "0.45"})
+
+        mgr = PositionManager(config, clob, db)
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()) as sleep_mock:
+            success = await mgr.open_position(
+                market_id="0xno_sleep_full",
+                target_token_id="yes_token",
+                entry_price=0.45,
+                size_usdc=15.0,
+                shares=33.0,
+                side="YES",
+            )
+
+        assert success is True
+        assert clob.place_order.call_count == 1
+        cooldown_calls = [c for c in sleep_mock.call_args_list if c.args == (0.5,)]
+        assert cooldown_calls == []
+
+    @pytest.mark.asyncio
+    async def test_cooldown_sleep_only_between_retry_attempts(self, db):
+        """Cooldown 0.5s runs only between active cascade attempts, not after the final fill."""
+        from unittest.mock import patch
+
+        market = {
+            "market_id": "0xsleep_only_retry",
+            "question": "Will BTC Up or Down - 5 Minutes?",
+            "category": "Crypto",
+            "yes_price": 0.45,
+            "no_price": 0.55,
+            "yes_volume_24h": 1000.0,
+            "total_volume": 5000.0,
+            "closes_at": int(time.time()) + 86400,
+            "last_scanned_at": int(time.time()),
+            "is_flagged": 0,
+            "flag_reason": None,
+            "last_seen_above_threshold": None,
+            "consecutive_cycles_above": 0,
+        }
+        await upsert_market(db, market)
+
+        config = _mock_config()
+        clob = AsyncMock()
+        clob.is_paper = True
+        clob.place_order = AsyncMock(side_effect=[
+            {"orderID": "ord_r1", "status": "KILLED"},
+            {"orderID": "ord_r2", "status": "MATCHED"},
+        ])
+        clob.get_order_status = AsyncMock(side_effect=lambda oid: {
+            "ord_r1": {"status": "KILLED", "orderID": "ord_r1"},
+            "ord_r2": {"status": "FILLED", "orderID": "ord_r2"},
+        }.get(oid))
+
+        mgr = PositionManager(config, clob, db)
+        ws = MagicMock()
+        ws.get_best_ask = MagicMock(side_effect=[0.45, 0.49])
+        mgr.ws = ws
+
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()) as sleep_mock:
+            success = await mgr.open_position(
+                market_id="0xsleep_only_retry",
+                target_token_id="yes_token",
+                entry_price=0.45,
+                size_usdc=15.0,
+                shares=33.0,
+                side="YES",
+            )
+
+        assert success is True
+        assert clob.place_order.call_count == 2
+        cooldown_calls = [c for c in sleep_mock.call_args_list if c.args == (0.5,)]
+        assert len(cooldown_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_no_cooldown_sleep_when_partial_leaves_under_min_size(self, db):
+        """Partial fill leaving fewer than order_min_size shares stops without 0.5s cooldown."""
+        from unittest.mock import patch
+
+        market = {
+            "market_id": "0xno_sleep_minsize",
+            "question": "Will BTC Up or Down - 5 Minutes?",
+            "category": "Crypto",
+            "yes_price": 0.50,
+            "no_price": 0.50,
+            "yes_volume_24h": 1000.0,
+            "total_volume": 5000.0,
+            "closes_at": int(time.time()) + 86400,
+            "last_scanned_at": int(time.time()),
+            "is_flagged": 0,
+            "flag_reason": None,
+            "last_seen_above_threshold": None,
+            "consecutive_cycles_above": 0,
+        }
+        await upsert_market(db, market)
+
+        config = _mock_config()
+        clob = AsyncMock()
+        clob.is_paper = True
+        # 16 of 20 shares filled @ $0.50 ($8 spent, $2 left => 4 shares < min size 5)
+        clob.place_order = AsyncMock(return_value={"orderID": "ord_part_min", "status": "MATCHED", "sizeMatched": "16.0"})
+        clob.get_order_status = AsyncMock(return_value={"status": "MATCHED", "orderID": "ord_part_min", "sizeMatched": "16.0", "price": "0.50"})
+
+        mgr = PositionManager(config, clob, db)
+        ws = MagicMock()
+        ws.get_best_ask = MagicMock(side_effect=[0.50, 0.50])
+        mgr.ws = ws
+
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()) as sleep_mock:
+            success = await mgr.open_position(
+                market_id="0xno_sleep_minsize",
+                target_token_id="yes_token",
+                entry_price=0.50,
+                size_usdc=10.0,
+                shares=20.0,
+                side="YES",
+            )
+
+        assert success is True
+        assert clob.place_order.call_count == 1
+        cooldown_calls = [c for c in sleep_mock.call_args_list if c.args == (0.5,)]
+        assert cooldown_calls == []
+
 
 
 class TestRaceConditionProtection:

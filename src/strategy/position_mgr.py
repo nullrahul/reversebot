@@ -761,10 +761,11 @@ class PositionManager:
                             price=current_limit_price,
                             size=remaining_shares
                         )
-                        # Fetch new live ask for next attempt
-                        live_ask = await _get_live_ask_price(target_token_id)
-                        current_limit_price = live_ask
-                        await asyncio.sleep(0.5)
+                        # Fetch new live ask for next attempt unless max attempts reached
+                        if attempts < max_attempts:
+                            live_ask = await _get_live_ask_price(target_token_id)
+                            current_limit_price = live_ask
+                            await asyncio.sleep(0.5)
                         continue
 
                     order_id = order_result.get("orderID") or order_result.get("id")
@@ -793,9 +794,10 @@ class PositionManager:
                             market_id=market_id,
                             order_id=order_id
                         )
-                        # Fetch new live ask for safety
-                        live_ask = await _get_live_ask_price(target_token_id)
-                        current_limit_price = live_ask
+                        # Fetch new live ask for safety unless max attempts reached
+                        if attempts < max_attempts:
+                            live_ask = await _get_live_ask_price(target_token_id)
+                            current_limit_price = live_ask
                         continue
 
                     status = str(status_check.get("status", "")).upper()
@@ -834,12 +836,25 @@ class PositionManager:
                         total_shares_filled += shares_filled_this_attempt
                         weighted_cost += shares_filled_this_attempt * price_filled_this_attempt
                         
-                    # Fetch new live ask for next attempt if budget is not fully spent and supports at least 1.0 share
+                    # Stop cascade without cooldown sleep once budget is exhausted or dust remains
                     remaining_budget = size_usdc - weighted_cost
+                    if (
+                        attempts >= max_attempts
+                        or remaining_budget <= 0.0
+                        or (total_shares_filled > 0.0 and remaining_budget < 1.01)
+                    ):
+                        continue
+
+                    # Fetch new live ask for next attempt if budget is not fully spent and supports at least 1.0 share
                     ideal_shares_remaining = remaining_budget / current_limit_price if current_limit_price > 0.0 else 0.0
                     if ideal_shares_remaining >= 1.0:
                         live_ask = await _get_live_ask_price(target_token_id)
                         current_limit_price = live_ask
+
+                    # Skip cooldown sleep when updated ask will immediately abort/break on next check
+                    next_target_shares = float(int(remaining_budget / current_limit_price)) if current_limit_price > 0.0 else 0.0
+                    if (total_shares_filled > 0.0 and next_target_shares < order_min_size) or current_limit_price >= 0.9900:
+                        continue
 
                     # Brief cooldown between attempts
                     await asyncio.sleep(0.5)

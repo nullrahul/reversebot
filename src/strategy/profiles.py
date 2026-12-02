@@ -716,7 +716,7 @@ class ProfileManager:
                         """
                         SELECT realised_pnl FROM profile_positions
                         WHERE profile_name = 'stop_loss' AND closed_at IS NOT NULL AND realised_pnl IS NOT NULL
-                        ORDER BY closed_at DESC
+                        ORDER BY closed_at DESC LIMIT 50
                         """
                     )
                     for r in sl_rows:

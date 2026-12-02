@@ -235,6 +235,9 @@ CREATE TABLE IF NOT EXISTS executioner_positions (
 CREATE INDEX IF NOT EXISTS idx_profile_positions_name ON profile_positions(profile_name);
 CREATE INDEX IF NOT EXISTS idx_profile_positions_status ON profile_positions(order_status);
 CREATE INDEX IF NOT EXISTS idx_profile_positions_market ON profile_positions(market_id);
+CREATE INDEX IF NOT EXISTS idx_profile_positions_prof_status_closed ON profile_positions (profile_name, order_status, closed_at);
+CREATE INDEX IF NOT EXISTS idx_profile_positions_covering ON profile_positions (profile_name, order_status, closed_at, realised_pnl, opened_at);
+CREATE INDEX IF NOT EXISTS idx_paper_positions_status_closed ON paper_positions (order_status, closed_at);
 
 
 -- Win rate tracker: Maintains aggregate metrics for rolling sizing
@@ -369,6 +372,8 @@ CREATE INDEX IF NOT EXISTS idx_positions_market ON positions(market_id);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events_log(event_type);
 CREATE INDEX IF NOT EXISTS idx_events_time ON events_log(event_time);
 CREATE INDEX IF NOT EXISTS idx_scan_log_time ON scan_log(scanned_at);
+CREATE INDEX IF NOT EXISTS idx_signals_timestamp ON signals(signal_timestamp);
+CREATE INDEX IF NOT EXISTS idx_signals_unresolved_ts ON signals(signal_timestamp) WHERE eventual_resolution IS NULL;
 
 -- Wick events: records wicks below 0.50 for duration audits
 CREATE TABLE IF NOT EXISTS wick_events (

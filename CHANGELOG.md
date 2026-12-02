@@ -1,5 +1,215 @@
 # RuFlo V3 Changelog & Strategic Guard History
 
+## [2026-11-29 13:46 IST] — Cascade Post-Fill Cooldown Removal & SQLite Signals/Profile Query Stall Fix
+- **Timestamp**: 2026-11-29 13:46 IST
+- **Action Taken**:
+  - Updated `PositionManager.open_position` in `src/strategy/position_mgr.py` to skip the trailing `_get_live_ask_price` poll and unconditional `await asyncio.sleep(0.5)` whenever the cascade loop has filled its budget, reached sub-minimum remainder (`< $1.01` or `< order_min_size` on partial fill), hit the `>= 0.9900` thin-book guard, or exhausted `max_attempts`. Also guarded attempt-failure retries on `attempts < max_attempts`.
+  - Updated `ProfileManager.evaluate_and_trigger` (`claude_good`) in `src/strategy/profiles.py` to bound its `stop_loss` consecutive-loss lookup with `LIMIT 50` instead of loading all closed `stop_loss` rows (`27,511+` rows).
+  - Added `idx_signals_timestamp` (`signals(signal_timestamp)`) and `idx_signals_unresolved_ts` (`signals(signal_timestamp) WHERE eventual_resolution IS NULL`) in `src/db/schema.sql` and created `src/db/migrations/v0017_add_signals_indexes.sql`.
+  - Added regression unit tests in `tests/test_position_mgr.py`, `tests/test_db.py`, and `tests/test_strategy_profiles.py`.
+- **The Problem**:
+  - Live/paper orders suffered an unconditional **500 ms delay after every fill** because `asyncio.sleep(0.5)` sat at the bottom of the cascade `while` loop before the next iteration checked `remaining_budget <= 0` or `< 1.01`.
+  - Production logs showed **10–12 second database stalls** inside `_global_entry_lock` whenever `recalculate_win_rates` triggered alongside live entry flow. Unindexed read-only benchmarks on the 686,741-row VPS `signals` table measured `11,069.8 ms` for `recalculate_win_rates` and `15,261.1 ms` for `check_resolutions`'s `eventual_resolution IS NULL` lookup, while `claude_good` loaded 27,511 unbounded `stop_loss` rows per signal.
+- **The Root Cause**:
+  1. `open_position` evaluated exit guards only at the top of the `while attempts < max_attempts` loop, forcing a wasted `0.5s` cooldown after Attempt 1 full fills and terminal remainders.
+  2. The `signals` table had no index covering `signal_timestamp`, forcing SQLite to perform full-table scans and `TEMP B-TREE` sorts on every 60s `recalculate_win_rates` run and `check_resolutions` unresolved scan over the single serialized `aiosqlite` connection.
+  3. `claude_good` omitted `LIMIT` on its descending `stop_loss` consecutive-loss query even though its gate only checks `consec_losses < 2`.
+- **The Solution**:
+  - Moved cascade continuation/budget checks before `asyncio.sleep(0.5)` so full fills, dust completions, thin-book aborts, and max-attempt exits return with 0ms cooldown while preserving 0.5s backoff between actual retries (`KILLED` or actionable partial fills).
+  - Indexed `signals(signal_timestamp)` and unresolved `signals(signal_timestamp) WHERE eventual_resolution IS NULL` (`v0017_add_signals_indexes.sql`) so `EXPLAIN QUERY PLAN` uses index scans with zero `TEMP B-TREE` sorting.
+  - Bounded `claude_good`'s query with `LIMIT 50` while preserving exact `order_status` compatibility.
+  - **VPS Deployment & Verification [2026-12-02 12:58 IST]**: Deployed via `rsync`, restarted `reversebot_rd` (`pid 3125275`), confirmed `v0017_add_signals_indexes` applied with clean startup logs, and measured read-only VPS query latency drop: `recalculate_win_rates` `11,069.8 ms` → **`9.03 ms`**, unresolved `signals` scan `15,261.1 ms` → **`0.14 ms`**.
+
+## [2026-11-28 12:58 IST] — Empirical Production Audit: Order Execution Latency, Firing Lag & Fill Turnaround
+- **Timestamp**: 2026-11-28 12:58 IST
+- **Action Taken**:
+  - Conducted a forensic database audit across production databases (`reversebot_rd.db`, live mode backups) on the remote VPS (`68.210.96.175`) using zero-lock read-only URI connections (`?mode=ro`).
+  - Executed `scratch/check_db_tables.py`, `scratch/audit_live_positions.py`, `scratch/deep_latency_audit.py`, and `scratch/deep_latency_audit_v2.py`.
+  - Audited **7,122,426 live API latency samples** in `spread_logs.api_latency_ms` and **366 live positions** (235 with confirmed Polymarket CLOB order IDs `0x...`), specifically analyzing the June 2026 live run and the August 17 – September 15, 2026 live run (`v5.56`/`v5.57` `LIVEMODE_CMH`).
+- **The Problem / User Request**: Determine exactly how much the bot lags from the moment the decision engine triggers an entry signal to the actual order fill on Polymarket CLOB, backed strictly by empirical database timestamps and verified code mechanics rather than theoretical assumptions.
+- **The Findings**:
+  1. **Polymarket API Network Round-Trip**: Across $N=100,000$ uniform samples of production `spread_logs.api_latency_ms`: Median = **11.41 ms**, P90 = **16.64 ms**, P95 = **23.50 ms**, P99 = **42.98 ms**, Mean = **27.92 ms**. VPS-to-Polymarket REST network transport is sub-25ms.
+  2. **End-to-End Live Execution Turnaround**: Across $N=146$ verified production live fills with Polymarket CLOB order IDs:
+     - Median Turnaround: **3.00 seconds** | Mean Turnaround: **5.05 seconds** | Min: **1.00 second** | Max: **27.00 seconds**.
+     - **50.8%** of orders fill in $\le 3\text{s}$, **73.4%** fill in $\le 5\text{s}$, with a **26.6%** tail between 6s and 27s.
+  3. **Architectural Latency Decomposition**:
+     - *EIP-712 Signing*: ~1–3 ms (local CPU).
+     - *Order Placement REST POST*: ~15–30 ms.
+     - *CLOB Matching & Status Polling*: 50 ms to 1,500 ms (polls every 50ms up to 1.5s/2.5s).
+     - *Post-Fill Balance & Trade Verification*: 1.0s to 3.0s (`/data/trades` query retries up to 3x with 1.0s sleep + `/balance-allowance` verification).
+     - *Tail Latency Cause (6–27s)*: Triggered by orderbook thinness guard (2.0s sleep if ask $\ge 0.99$) and cascade fill retry loops (0.5s sleep per retry up to 15 attempts when top-of-book depth is insufficient for order size).
+  4. **August–September Live Run (89 trades)**: Traded under `v5.56-exit-rules-modified` and `v5.57-resolution-gate-restored` using `strategy_mode="LIVEMODE_CMH"`. 88 of 89 positions had confirmed CLOB order IDs, buying extreme out-of-the-money / mean-reversion contracts at $0.01–$0.06 per share.
+
+## [2026-11-21 18:48 IST] — Quantitative Architecture Step 6: 10-Minute Forensic Code Audit of Champion V4 & Reconciliation
+- **Timestamp**: 2026-11-21 18:48 IST
+- **Action Taken**:
+  - Authored and executed `scratch/forensic_audit_v4.py` on the QuickPod 12-core server to investigate the auditor's two mathematical anomalies and run all five falsifiable checks.
+  - **Check 1 (Same-Baseline Parity)**: Confirmed `init_score = logit(p_mid)` anchors strictly to the unbiased contract mid-price (`Log-Loss = 0.64445, AUC = 0.6737`), which is strictly superior to the ask quote (`entry_price, Log-Loss = 0.76589, AUC = 0.4965`). V4 model achieves `0.63002` Log-Loss, verifying genuine **+2.238% LLSS** and **+0.0187 AUC lift**.
+  - **Check 2 (Anomaly B PnL Math Reconciliation)**: Solved why fixed-$10 PnL was +$3.04/trade instead of the linear average-price expectation ($1.55/trade). Mean contract entry cost was $c = \$0.4915$ (expected: $2.32/t). The remaining +$0.72/trade difference is driven by **Jensen's Inequality on Harmonic Leverage**: 29 trades were taken on cheap contracts ($0.15–$0.25, avg cost $0.222, 45 shares/$10 stake) where realized win rate was 51.7% vs 22.7% break-even (+29.0% edge), generating +$369.99 net profit (+$12.76/trade). Every single price decile from $0.15 to $0.85 had realized win rates strictly exceeding break-even.
+  - **Check 3 (Seconds to Close Breakdown)**: Verified that 63.1% of trades (243/385) occurred with **> 180s remaining** (early/mid window), generating +$466.02 net profit with 56.4% win rate. Disproved stale quote expiration bias.
+  - **Check 4 (2s & 5s Lag Stress Test)**: Shifted all cross-asset and candle momentum features backward by +2s and +5s. LLSS remained constant at **+2.231%** and AUC at **0.6923**, proving **zero timestamp boundary leakage**.
+  - **Check 5 (Cluster-Robust Standard Error)**: Grouped the 385 trades into 15-minute calendar buckets. The 385 trades collapsed into **343 independent clusters** (avg 1.12 trades/cluster). Calculated cluster standard error = $0.72 and **cluster-adjusted $t$-statistic = 4.71** (far exceeding the $t \ge 2.0$ requirement, $p < 0.00001$).
+
+
+## [2026-11-21 18:35 IST] — Quantitative Architecture Step 5: Implementation of Domain-Gated Residual Model & Baker-McHale Bayesian Kelly
+- **Timestamp**: 2026-11-21 18:35 IST
+- **Action Taken**:
+  - Implemented the external reasoning model's Domain-Gated Option A blueprint in `scratch/train_quant_models_v4_domain_gated.py` on the QuickPod 12-core server.
+  - Applied deterministic active-flow domain pre-filter: `spread <= 3.0¢` AND (`abs(cvd_60s) >= 10,000` OR `abs(book_imbalance) >= 0.08` OR `abs(candle_1_delta_bps) >= 8.0`), stripping out 39.1% dead noise while retaining 32,014 active dislocation markets.
+  - Trained regularized residual LightGBM with `init_score = logit(p_mid)`, `max_depth = 4`, `num_leaves = 11`, `min_child_samples = 100`, `reg_alpha = 5.0`, `reg_lambda = 25.0`, `min_gain_to_split = 1.0`.
+  - Extracted raw residual log-odds $\Delta \eta$ with `raw_score=True` and calibrated 1-parameter shrinkage $\alpha$ against market base margin.
+  - Implemented Baker-McHale Market-Centered Bayesian Posterior Kelly Sizing anchored to the break-even prior ($N_0 = 200, p_0 = 0.5379$) with closed-form epistemic damping $\kappa = \frac{(0.98\mu - c)^2}{(0.98\mu - c)^2 + (0.98\sigma)^2}$.
+  - Evaluated on strictly out-of-sample holdout (4,803 unseen future active markets) under 1.5¢ taker slippage and 2.0% fees:
+    - **Log-Loss Skill Score (LLSS)**: **+2.238%** improvement over market mid-price quote (11x higher than the auditor's +0.2% hurdle).
+    - **Brier Skill Score (BSS)**: **+2.769%**.
+    - **ROC-AUC**: **0.6923** vs 0.6737 market quote (+0.0187 discriminative gain).
+    - **Taker Realized PnL (Hurdle >= +1.0¢/share)**: 385 unique markets | **61.82% Win Rate** vs 53.5% break-even | **$z = 3.27, p = 0.00054** (statistically significant at $\alpha = 0.001$) | Fixed $10 PnL: **+$1,171.38** (+$3.04/trade) | Bayesian Kelly PnL: **+$2,517.53**.
+    - **Maker Execution (Hurdle >= +1.0¢/share at Mid)**: 738 unique markets | **59.76% Win Rate** | Fixed $10 PnL: **+$1,997.61** (+$2.71/trade) | Bayesian Kelly PnL: **+$4,248.51**.
+
+
+## [2026-11-21 18:25 IST] — Quantitative Audit Step 4: Empirical Regime Validation & Master Reasoning Architecture Prompt
+- **Timestamp**: 2026-11-21 18:25 IST
+- **Action Taken**:
+  - Re-ran `scratch/backtest_absorption_regimes.py` on the QuickPod 12-core server across all 52,554 deduplicated market events.
+  - Confirmed the empirical failure of naive momentum: Unfiltered trades across 36,164 Train markets, 7,758 Val markets, and 7,710 Test markets suffer an inescapable **-3.24% to -4.69% deficit below break-even** (net loss: -$38,321.12) due to 1.5¢ taker slippage and 2.0% fee friction.
+  - Validated the **"Absorption Dip Deep"** edge: On 135 strictly unseen, out-of-sample future markets (test holdout), buying YES ($0.40–$0.65) during spot accumulation (`cvd_60s >= $20,000`) following an exhaustion dip (`candle_1_delta_bps <= -10 bps`) achieved **58.52% Win Rate** vs **53.79% Break-even** (+**4.73% net cash edge**, +**$120.38 net PnL**, MaxDD $55.34).
+  - Confirmed the **"Momentum Exhaustion Trap"**: Buying YES after explosive green breakout candles (`candle_1_delta_bps >= +25 bps`) produced catastrophic losses (**40.97% to 45.45% Win Rate**, **-5.43% to -10.51% net edge** below break-even).
+  - Authored a comprehensive Master Briefing and Architectural Question Prompt for the external high-reasoning AI model covering residual target formulation, cross-exchange latency arbitrage physics, Bayesian shrinkage for small-sample regimes ($N=135$), and sequential martingale/e-value stopping rules for shadow verification.
+
+
+## [2026-11-21 18:12 IST] — Quantitative Audit Step 3: Forensic Verification of External Critique & Deduplicated Institutional Alpha Engine
+- **Timestamp**: 2026-11-21 18:12 IST
+- **Action Taken**:
+  - Authored and executed `scratch/train_quant_models_v3_institutional.py` on the QuickPod 12-core server to rigorously test all hypotheses raised by the external reasoning model.
+  - Implemented strict deduplication: collapsed 598,962 clustered signals down to **52,554 unique, non-overlapping market events** (1 decision per `market_id`), eliminating sample inflation.
+  - Evaluated the Market-Price-Only Zero-Alpha Baseline: Discovered that Polymarket mid-price alone achieves **ROC-AUC = 0.7081** and **Log-Loss = 0.6243** on deduplicated markets (proving the external model's claim that comparing against a 0.6921 coin-flip was an invalid null benchmark).
+  - Trained Residual LightGBM with `init_score = logit(p_mkt)` to force trees to model pure mispricing ($\Delta \eta$).
+  - Corrected EV formula from fractional ROI to exact **Cents-per-Share Cash Edge**: $EV_{\text{share}} = 0.98\hat{p} - (\text{entry\_price} + \text{slippage})$.
+  - Audited all 52,554 deduplicated markets across 5¢ price deciles under 1.5¢ taker slippage and 2.0% fees: Proved that unfiltered trades across every single price decile suffer a structural **2.5% to 4.5% deficit below break-even** due to friction drag.
+  - Discovered the "Absorption Dip" momentum dynamic: In Train+Val, buying YES during spot accumulation (`cvd_60s >= $20,000`) after an exhaustion pullback (`candle_1_delta_bps <= 0 bps`) yielded a **58.27% win rate** (+**3.37% net edge** above the 54.9% break-even hurdle), whereas buying after explosive breakout wicks (`candle_1_delta_bps >= +30 bps`) collapsed to a losing **40.16% win rate**.
+
+
+## [2026-11-21 17:35 IST] — Approach B Step 2: Cross-Asset Lead/Lag Feature Expansion & Champion Model V2
+- **Timestamp**: 2026-11-21 17:35 IST
+- **Action Taken**:
+  - Implemented Step 2 (Cross-Asset Feature Expansion) in `scratch/train_quant_models_v2_cross_asset.py` and executed on the QuickPod 12-core server.
+  - Engineered cross-asset asynchronous telemetry using Polars `join_asof` (backward matching within 15-second tolerance):
+    - `peer_spot_velocity_10s`, `peer_cvd_60s`, `peer_candle_1_delta_bps` (BTC peer data for ETH signals, ETH peer data for BTC signals).
+    - `cross_asset_concordance` (Directional agreement: +1 aligned, -1 divergent).
+    - `cross_asset_velocity_spread` and `cross_asset_vol_ratio` (Relative volatility spillover).
+    - Microstructure interactions: `time_decay_urgency`, `flow_to_depth_ratio`, `depth_asymmetry`, `spread_drag_pct`, `candle_acceleration`, `velocity_depth_pressure`.
+  - Trained Champion Model V2 across all 12 CPU cores on 291,532 valid signals.
+  - Saved new champion model artifact to `/quickpod/ml_lab/models/champion_quant_v2_cross_asset.txt` (84 KB).
+- **The Empirical Findings (Out-of-Sample Test Set: 43,730 Unseen Future Signals)**:
+  1. **ROC-AUC Advancement**:
+     - Increased from `0.6713` (V1 Optuna) to **`0.6757`** (+0.44% discriminative gain).
+     - Brier Score improved to **`0.2269`**.
+  2. **Top Features by Information Gain (The Peer Dominance Discovery)**:
+     - `effective_entry_price`: **43.5%** (#1, Contract cost).
+     - `peer_candle_1_delta_bps` [⭐ NEW]: **13.6%** (#2, The lead momentum of the peer asset is the second most powerful signal across the entire 600,000-signal archive).
+     - `window_code`: **8.8%** (#3, 5m vs 15m structural dynamics).
+     - `candle_1_delta_bps`: **7.4%** (#4, Own lead candle momentum).
+     - `candle_acceleration` [⭐ NEW]: **6.7%** (#5, Second derivative of momentum).
+     - `spread_drag_pct` [⭐ NEW]: **5.4%** (#6, Friction ratio to price).
+     - `bid_depth_usd_1c`: **4.6%** (#7, Orderbook support).
+     - `cross_asset_vol_ratio` [⭐ NEW]: **1.4%** (#10, Volatility spillover).
+     - `depth_asymmetry` [⭐ NEW]: **1.0%** (#12, Bid vs Ask book thickness).
+     - **Cumulative Impact**: New Step 2 features command **over 28% of total decision-making gain**.
+  3. **Capacity-Constrained Out-of-Sample PnL (Max $25/Trade, 1.5¢ Slippage, 2% Fees)**:
+     - **EV Hurdle > +3.0¢**: 12,276 trades | **+$7,189.96** Net PnL.
+     - **EV Hurdle > +5.0¢**: 10,870 trades | **+$7,766.15** Net PnL.
+     - **EV Hurdle > +7.0¢**: 9,931 trades | **+$8,664.61** Net PnL (+**$0.87 / trade edge**).
+
+
+## [2026-11-21 17:15 IST] — Approach B Optuna Hyperparameter Optimization & Champion Model Export
+- **Timestamp**: 2026-11-21 17:15 IST
+- **Action Taken**:
+  - Authored `scratch/optuna_quant_tuning.py` and executed 50-trial Optuna hyperparameter optimization study across all 12 CPU cores on the QuickPod (`/quickpod/ml_lab/`).
+  - Tuned `learning_rate`, `num_leaves`, `max_depth`, `min_child_samples`, `subsample`, `colsample_bytree`, `reg_alpha` (L1), and `reg_lambda` (L2) with objective `binary_logloss`.
+  - Trained final Champion LightGBM model on Train (204,072) + Validation (43,730) sets using optimal hyperparameters from Trial #21.
+  - Saved persistent Champion Model file to `/quickpod/ml_lab/models/champion_quant_lightgbm.txt`.
+  - Evaluated on strictly untouched out-of-sample Holdout Test Set (43,730 latest historical signals) under 1.5¢ taker slippage and 2.0% transaction fee friction.
+  - Preserved comprehensive quantitative roadmap for next phases (Option B: Cross-Asset Interaction Features, Option C: Zero-Risk Production Shadow Logger).
+- **The Optimal Hyperparameters (Trial #21)**:
+  - `learning_rate`: `0.05643`
+  - `num_leaves`: `21` (Pruned complex leaf branches to suppress noise)
+  - `max_depth`: `7`
+  - `min_child_samples`: `177` (High leaf sample minimum prevents memorizing individual wicks)
+  - `subsample`: `0.67573`
+  - `colsample_bytree`: `0.92159`
+  - `reg_alpha` (L1): `0.02246`
+  - `reg_lambda` (L2): `1.02344`
+- **The Empirical Findings (Champion Model Out-of-Sample Test)**:
+  1. **Predictive Edge Upgrade**:
+     - ROC-AUC increased from `0.6660` to **`0.6713`** (+0.53% discriminative gain).
+     - Log-Loss improved from `0.6544` to **`0.6514`** (vs. 0.6921 baseline).
+     - Brier Score: **`0.2271`**.
+  2. **Capacity-Constrained Net PnL (Max $25/Trade, 1.5¢ Slippage, 2% Fees)**:
+     - **EV Hurdle > +3.0¢**: 11,977 trades | **+$9,009.59** Net PnL (+**$0.75 / trade edge**).
+     - **EV Hurdle > +5.0¢**: 10,546 trades | **+$10,283.71** Net PnL (+**$0.98 / trade edge**).
+     - **EV Hurdle > +7.0¢**: 9,684 trades | **+$11,144.58** Net PnL (+**$1.15 / trade edge**).
+- **Roadmap for Further Steps (Documented for Future Execution)**:
+  - **Option B (Feature Expansion)**: Cross-asset interaction telemetry (BTC spot velocity leading ETH/SOL wicks, Binance liquidation spikes).
+  - **Option C (Silent Shadow Mode Logger)**: Adding a non-intrusive hook to the live bot on `68.210.96.175` that logs Champion Model inferences into a SQLite `shadow_quant_evaluations` table with zero real or paper capital risked.
+
+
+## [2026-11-21 16:08 IST] — QuickPod 12-Core Machine Learning Lab Initialization & Approach B Baseline Verification
+- **Timestamp**: 2026-11-21 16:08 IST
+- **Action Taken**:
+  - Successfully configured and initialized the new 12-core Intel i5-12400 QuickPod server (`79.137.99.12:41816`) as an isolated, high-performance Quant Machine Learning Lab (`/quickpod/ml_lab/`).
+  - Installed Python 3.11, `uv`, `lightgbm 4.7.0`, `polars 2.1.0`, `pyarrow 26.0.1`, `scikit-learn 1.9.1`, and `optuna 5.1.0` in a dedicated virtual environment (`/quickpod/ml_lab/.venv`).
+  - Authored safe read-only data extraction script `scratch/export_signals_dataset.py` with strict SQLite safeguards (`?mode=ro`, 60-second busy timeout, memory streaming).
+  - Executed extraction on production VPS `68.210.96.175` and exported **598,962 historical signals** (25.68 MB compressed JSONL) in 37.4 seconds with zero production disruption or database locks.
+  - Transferred the dataset to `/quickpod/data/signals_dataset.jsonl.gz`.
+  - Authored and trained `scratch/train_quant_models.py` (Approach B: Two-Stage Calibrated Probability Engine) multi-threaded across all 12 CPU cores.
+  - Conducted rigorous chronological out-of-sample backtest (70% Train: 204,072 rows, 15% Val: 43,730 rows, 15% Test: 43,730 rows) with 1.5¢ simulated slippage and 2.0% transaction fee friction.
+- **The Goal**:
+  - Test and verify the real-world statistical edge of Approach B (Machine Learning Calibrated Decision Engine) using historical telemetry without touching or risking active production bot code or live capital.
+- **The Empirical Findings (Out-of-Sample Holdout Set)**:
+  1. **Model Discriminative Edge**:
+     - Out-of-Sample ROC-AUC: **0.6660** (Substantial predictive edge over financial market random walk 0.50).
+     - Out-of-Sample Log-Loss: **0.6544** (vs. 0.6921 baseline).
+  2. **Top Features by Information Gain**:
+     - `effective_entry_price`: **47.9%** (Contract cost is the single greatest predictor of EV).
+     - `candle_1_delta_bps`: **15.4%** (Spot price momentum velocity leading into the signal).
+     - `window_code`: **8.0%** (5m vs 15m structural market differences).
+     - `persistence_score`: **6.6%** (Streak momentum continuity).
+     - `bid_depth_usd_1c`: **6.2%** (Top-of-book orderbook support within 1 cent).
+     - `bid_ask_spread_at_signal`: **4.2%** (Spread friction).
+     - `streak_depth`: **4.2%** (Streak counter).
+  3. **Real-World Friction-Adjusted PnL (Holdout Test: 43,730 Unseen Signals)**:
+     - **Naive Strategy** (Take All): 43,730 trades | 47.43% WR | **-$1,564.21 units loss** (bleeds to spreads & fees).
+     - **Human Heuristic** (CVD > $20k + Imbalance): 1,189 trades | 43.90% WR | **+$7.85 units**.
+     - **Approach B Quant Model** (EV > +4.0¢ Hurdle, Capped $10/trade): 13,846 trades | 36.53% WR | **+$10,800.39 net PnL** (+**$0.78 / trade average edge** after fees and 1.5¢ taker slippage).
+     - **Approach B Quant Model** (EV > +8.0¢ Hurdle, Capped $10/trade): 11,659 trades | 33.81% WR | **+$11,892.07 net PnL** (+**$1.02 / trade average edge**).
+  4. **Key Strategic Insight**:
+     - On cheap contracts ($0.15–$0.40), the model achieved a 29.0% win rate against a break-even threshold of ~20% ($5x payout), capturing massive positive asymmetric EV.
+     - On expensive contracts ($0.60–$0.85), the model achieved a **73.0% win rate**, passing only high-probability leads that clear taker friction.
+
+- **Timestamp**: 2026-11-15 15:00 IST
+- **Action Taken**:
+  - Identified and resolved dashboard performance bottlenecks across auth verification, profile switching, database queries, and frontend Chart.js rendering while preserving 100% of plotted trades for quantitative analysis.
+  - Added dedicated, instant `/api/auth/verify` and `/rd/api/auth/verify` endpoints returning in 1.8 milliseconds, replacing the heavy `/stats` call in `login()` so the password modal disappears immediately.
+  - Consolidated `get_stats()` in `src/api/dashboard.py` from 10 sequential full-table scans into a single aggregated SQL query with 30-second in-memory caching for global scanner metrics.
+  - Added composite indexes `idx_profile_positions_prof_status_closed`, `idx_profile_positions_covering`, and `idx_paper_positions_status_closed` to SQLite database and `src/db/schema.sql`.
+  - Optimized Chart.js rendering in `dashboard/rd.html` and `dashboard/index.html` with `pointRadius: 0`, `pointHoverRadius: 5`, `tension: 0`, and `animation: false` so 80,000+ trade points render in ~15ms without locking the browser thread.
+  - Throttled reversal status queries in WebSocket loop to 5 seconds to reduce lock contention.
+  - Verified with 210 passing unit tests and live curl benchmarks on VPS `68.210.96.175`.
+- **The Problem**:
+  - Entering the password took 14.5 seconds to unlock.
+  - Switching between profiles took 30 to 45 seconds.
+  - Main PnL graph froze the browser tab for 5 to 10 seconds due to 80,000 bezier spline evaluations and circle drawing calls.
+- **The Root Cause**:
+  - `login()` invoked `/rd/api/stats?profile=<currentProfile>`, which executed 10 sequential un-indexed queries on a 682,000-row table before hiding the modal.
+  - `profile_positions` lacked composite indexes for `(profile_name, order_status, closed_at)`.
+  - Chart.js rendered bezier curves (`tension: 0.4`) and canvas circles (`pointRadius: 3`) on 81,550 points simultaneously.
+- **The Solution & Benchmark Results**:
+  - `auth/verify`: **0.0018s** (down from 14.5s) — instant login.
+  - `stats?profile=single_market_hedge_cheap`: **0.036s** (down from 14.5s — 400x speedup).
+  - `history?limit=30`: **0.009s** (down from 18.9s — 2,100x speedup).
+  - `pnl-series?profile=single_market_hedge_cheap`: **0.96s** (down from 10.0s) with 100% full trade-by-trade resolution preserved.
+  - Browser rendering: **< 15ms** without tab freezing.
+
 ## [2026-10-31 11:15 IST] — Security Sanitation, Gitignore Hardening & Main Branch Core Release
 - **Timestamp**: 2026-10-31 11:15 IST
 - **Action Taken**:
@@ -11,6 +221,20 @@
 - **The Goal**:
   - Securely update the GitHub repository `main` branch with the clean, complete core engine without exposing credentials, passwords, or temporary scratch dumps.
 
+
+## [2026-11-15 16:50 IST] — Quantitative Audit Step 7: Audit of User-Provided SQL Query & True CMH Historical PnL
+- **Timestamp**: 2026-11-15 16:50 IST
+- **Action Taken**:
+  - Authored `scratch/test_user_sql.py` and executed against `reversebot_rd.db` on VPS (`68.210.96.175`).
+  - Audited the user's proposed self-joining SQL query for `cross_market_hedge` `< 0.07` with `pair_cost <= 0.40`.
+  - Identified 4 specific logical bugs: strict 0s timestamp equality dropping 32 trades, missing `p1.symbol != p2.symbol` causing 14 same-symbol pairings, DB stop-loss exit masking 3 whipsaw wins, and omission of twin leg PnL.
+- **The Empirical Findings (All-Time CMH Sub-0.07 PnL)**:
+  1. **User Query As-Is**: **85 trades | 15 Wins (17.6% WR) | +$1,845.64 PnL**.
+  2. **Corrected Query (Cheap Leg Only, True HTR)**: **104 trades | 20 Wins (19.2% WR) | +$2,554.00 PnL**.
+  3. **Corrected Query (Both Legs Combined — True Hedge)**:
+     - Cheap Leg: **+$2,554.00** (20 wins)
+     - Twin Leg: **+$432.19** (27 wins)
+     - **Total Realised Pair PnL: +$2,986.19** across 104 pairs.
 
 ## [2026-10-26 22:25 IST] — Self-Healing: Pure Read-Only Window-Function SQL Query for Restricted Consoles
 - **Timestamp**: 2026-10-26 22:25 IST

@@ -1561,6 +1561,76 @@ class TestGuardianABTesting:
         conn.close()
         os.unlink(tmp.name)
 
+    @pytest.mark.asyncio
+    async def test_claude_good_stop_loss_streak_query_is_bounded(self, db):
+        """claude_good must bound its stop_loss history lookup with LIMIT 50 and preserve >=2 loss trigger."""
+        import src.strategy.profiles as profiles_mod
+
+        pos_mgr_mock = MagicMock()
+        pos_mgr_mock.open_profile_position = AsyncMock()
+        pos_mgr_mock.ws = MagicMock()
+        pos_mgr_mock.ws.get_best_ask = MagicMock(return_value=0.55)
+
+        pm = ProfileManager(db, pos_mgr_mock)
+        await pm._init_opened_list()
+
+        # Seed 60 closed stop_loss trades where the most recent 3 are losses
+        base_ts = int(time.time()) - 1000
+        for i in range(60):
+            m_id = f"sl_hist_{i}"
+            await upsert_market(db, _sample_market(market_id=m_id))
+            pnl = -5.0 if i >= 57 else 4.0
+            await db.execute(
+                """
+                INSERT INTO profile_positions (
+                    position_id, profile_name, market_id, side, entry_price,
+                    size_usdc, shares_bought, order_status, opened_at, closed_at, realised_pnl
+                ) VALUES (?, 'stop_loss', ?, 'NO', 0.50, 10.0, 20.0, 'FILLED', ?, ?, ?)
+                """,
+                (f"pid_sl_{i}", m_id, base_ts + i - 10, base_ts + i, pnl),
+            )
+        await db.commit()
+
+        market = _sample_market(
+            market_id="claude_good_limit_test",
+            yes_price=0.45,
+            no_price=0.55,
+            window_minutes=15,
+            closes_at=int(time.time()) + 900,
+        )
+        await upsert_market(db, market)
+
+        observed_sqls = []
+        orig_fetch_all = profiles_mod.fetch_all
+
+        async def spy_fetch_all(conn, sql, params=(), *args, **kwargs):
+            rows = await orig_fetch_all(conn, sql, params, *args, **kwargs)
+            if "FROM profile_positions" in sql and "profile_name = 'stop_loss'" in sql:
+                observed_sqls.append((sql, len(rows)))
+            return rows
+
+        with patch("src.strategy.profiles.fetch_all", side_effect=spy_fetch_all):
+            await pm.evaluate_and_trigger(
+                market=market,
+                side="NO",
+                entry_price=0.55,
+                size_usdc=10.0,
+                shares=18.18,
+                strategy_mode="TREND",
+                elapsed_secs=10.0,
+                persistence_score=0.6,
+                should_block_for_loss=False,
+                active_strategy="TREND",
+            )
+
+        assert observed_sqls, "Expected claude_good to query stop_loss history"
+        cg_sql, cg_row_count = observed_sqls[0]
+        assert "LIMIT 50" in cg_sql.upper()
+        assert cg_row_count == 50
+
+        triggered = [c.kwargs.get("profile_name") for c in pos_mgr_mock.open_profile_position.call_args_list]
+        assert "claude_good" in triggered
+
 
 
 

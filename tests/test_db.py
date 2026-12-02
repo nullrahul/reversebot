@@ -343,3 +343,45 @@ class TestPaperPositions:
 
         assert await count_open_positions(db, paper=False) == 1
         assert await count_open_positions(db, paper=True) == 1
+
+
+class TestSignalsIndexes:
+    """Verify signals indexes exist and eliminate full-table temp B-tree sorts."""
+
+    @pytest.mark.asyncio
+    async def test_signals_indexes_created_and_used_by_query_planner(self, db):
+        cursor = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='signals'"
+        )
+        index_names = {row[0] for row in await cursor.fetchall()}
+        assert "idx_signals_timestamp" in index_names
+        assert "idx_signals_unresolved_ts" in index_names
+
+        recalc_plan = await (await db.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT signal_id, entry_price, side, eventual_resolution,
+                   symbol, window_size as window, direction, eventual_pnl,
+                   yes_price_at_signal, guard_result, signal_timestamp
+            FROM signals
+            WHERE eventual_resolution IS NOT NULL AND eventual_resolution != 'UNKNOWN'
+            ORDER BY signal_timestamp DESC
+            LIMIT 1000
+            """
+        )).fetchall()
+        recalc_details = " | ".join(str(r[3]) for r in recalc_plan)
+        assert "idx_signals_timestamp" in recalc_details
+        assert "USE TEMP B-TREE FOR ORDER BY" not in recalc_details
+
+        unres_plan = await (await db.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT signal_id, market_id FROM signals
+            WHERE eventual_resolution IS NULL
+            ORDER BY signal_timestamp DESC
+            LIMIT 20
+            """
+        )).fetchall()
+        unres_details = " | ".join(str(r[3]) for r in unres_plan)
+        assert "idx_signals_unresolved_ts" in unres_details
+        assert "USE TEMP B-TREE FOR ORDER BY" not in unres_details
