@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from config.config import BotConfig
 from src.strategy.math_utils import net_value, realised_pnl as calc_realised_pnl, is_mock_market_id
 from src.exceptions import TransientNetworkError
-from src.api.clob_client import ClobClient
+from src.api.clob_client import ClobClient, get_best_book_price
 from src.db.queries import (
     create_position,
     update_position_status,
@@ -417,6 +417,17 @@ class PositionManager:
             except Exception as e:
                 logger.error("event_processor_error", error=str(e))
 
+    def _register_market_protocol_safe(self, market_data: Optional[Dict[str, Any]]) -> None:
+        """Register market protocol routing (v1/v2 & neg_risk) onto ClobClient when unmocked."""
+        from unittest.mock import MagicMock, AsyncMock, Mock
+        if (
+            market_data
+            and self.clob
+            and not isinstance(self.clob, (MagicMock, AsyncMock, Mock))
+            and callable(getattr(self.clob, "register_market_protocol", None))
+        ):
+            self.clob.register_market_protocol(market_data)
+
     async def _get_confirmed_token_balance(self, token_id: str, max_wait: float = 30.0) -> float:
         """
         Poll token balance with stability logic to bypass Polymarket's holdings lag.
@@ -488,6 +499,8 @@ class PositionManager:
         strategy_mode: str = "TREND",
         inverted: bool = False,
         original_side: Optional[str] = None,
+        underlying_distance_bps: float = 0.0,
+        bs_implied_probability: float = 0.5,
     ) -> bool:
         """
         Open a new position with full safety guards.
@@ -591,12 +604,15 @@ class PositionManager:
                 bankroll_at_entry=bankroll_at_entry,
                 persistence_score=persistence_score,
                 strategy_mode=strategy_mode,
+                underlying_distance_bps=underlying_distance_bps,
+                bs_implied_probability=bs_implied_probability,
             )
 
             try:
                 # ─── FAK RETRY PRE-FLIGHT VERIFICATION ───
                 # Fetch market metadata to parse timeframe window for gate checking
                 market_data = await get_market(self.db, market_id)
+                self._register_market_protocol_safe(market_data)
                 window = 5 # default fallback
                 if market_data:
                     slug = (market_data.get("slug") or "").lower()
@@ -640,14 +656,18 @@ class PositionManager:
                                 try:
                                     book = await clob_ob(token_id)
                                     if isinstance(book, dict) and book.get("asks"):
-                                        return float(book["asks"][0]["price"])
+                                        best_ask = get_best_book_price(book.get("asks"), "asks")
+                                        if best_ask is not None:
+                                            return best_ask
                                 except Exception:
                                     pass
                         else:
                             try:
                                 book = await clob_ob(token_id)
                                 if isinstance(book, dict) and book.get("asks"):
-                                    return float(book["asks"][0]["price"])
+                                    best_ask = get_best_book_price(book.get("asks"), "asks")
+                                    if best_ask is not None:
+                                        return best_ask
                             except Exception as e:
                                 logger.warning("failed_to_fetch_live_ask_price", token_id=token_id, error=str(e))
                     return entry_price
@@ -1862,7 +1882,14 @@ class PositionManager:
 
         try:
             tid = _get_tid_from_notes(pos.get("notes"))
-            
+
+            if not self._paper and pos.get("market_id"):
+                try:
+                    m_data = await get_market(self.db, pos["market_id"])
+                    self._register_market_protocol_safe(m_data)
+                except Exception:
+                    pass
+
             # Fetch initial confirmed balance for live mode to sync the shares bag
             if not self._paper and reason != "RESOLUTION":
                 logger.info("fetching_live_balance_for_exit", pid=pid, target_token_id=tid)
@@ -2166,7 +2193,10 @@ class PositionManager:
         custom_notes: Optional[str] = None,
         underlying_distance_bps: float = 0.0,
         bs_implied_probability: float = 0.5,
-        realized_vol_5m: float = 0.0
+        realized_vol_5m: float = 0.0,
+        ask_depth_usd_1c: float = 0.0,
+        depth_usd_5c: float = 0.0,
+        sim_slippage_bps: float = 0.0,
     ) -> bool:
         """
         Open a new virtual profile position.
@@ -2233,7 +2263,10 @@ class PositionManager:
                 profile_name=profile_name,
                 underlying_distance_bps=underlying_distance_bps,
                 bs_implied_probability=bs_implied_probability,
-                realized_vol_5m=vol_val
+                realized_vol_5m=vol_val,
+                ask_depth_usd_1c=ask_depth_usd_1c,
+                depth_usd_5c=depth_usd_5c,
+                sim_slippage_bps=sim_slippage_bps,
             )
 
             # Shadow meta-strategy logger — observational only

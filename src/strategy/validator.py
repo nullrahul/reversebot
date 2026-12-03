@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from config.config import BotConfig
 from src.strategy.math_utils import FEE_MULTIPLIER
-from src.api.clob_client import ClobClient
+from src.api.clob_client import ClobClient, get_best_book_price
 from src.db.queries import (
     has_open_position_for_market,
     count_open_positions,
@@ -193,8 +193,10 @@ class SignalValidator:
             if book:
                 bids = book.get("bids", [])
                 asks = book.get("asks", [])
-                best_bid = float(bids[0]["price"]) if bids else 0.0
-                best_ask = float(asks[0]["price"]) if asks else 1.0
+                best_bid = get_best_book_price(bids, "bids")
+                best_ask = get_best_book_price(asks, "asks")
+                best_bid = best_bid if best_bid is not None else 0.0
+                best_ask = best_ask if best_ask is not None else 1.0
                 no_spread = best_ask - best_bid
                 if best_ask > 0:
                     spread_pct = no_spread / best_ask

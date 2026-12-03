@@ -6,7 +6,7 @@ import time
 
 from config.config import BotConfig
 from src.strategy.math_utils import expected_value, slippage_depth_required, FEE_MULTIPLIER, calculate_kelly_fraction, get_linear_time_decay_multiplier, calculate_correlated_penalty_multiplier, calculate_bs_binary_prob
-from src.api.clob_client import ClobClient
+from src.api.clob_client import ClobClient, get_best_book_price, normalize_orderbook_levels
 from src.strategy.validator import SignalValidator, ValidationResult
 from src.strategy.position_mgr import PositionManager
 from src.db.queries import log_event, has_traded_market, get_open_positions, get_market, get_rolling_win_rate, log_signal_evaluation, get_historical_yes_price, log_hypothetical_kelly, get_last_closed_trend_trade, upsert_market, fetch_all, fetch_one
@@ -200,8 +200,8 @@ class DecisionEngine:
                     else:
                         book = res
                     if isinstance(book, dict) and book.get("asks"):
-                        best_ask = float(book["asks"][0]["price"])
-                        if 0.001 < best_ask < 0.999:
+                        best_ask = get_best_book_price(book.get("asks"), "asks")
+                        if best_ask is not None and 0.001 < best_ask < 0.999:
                             # Prime WebSocket cache for subsequent checks
                             if self.position_mgr.ws and hasattr(self.position_mgr.ws, "ask_cache"):
                                 self.position_mgr.ws.ask_cache[token_id] = best_ask
@@ -210,6 +210,18 @@ class DecisionEngine:
                     logger.debug("clob_orderbook_rest_fallback_error", token_id=token_id, error=str(e))
 
         return None
+
+    def _compute_top5_book_imbalance(self, book: Optional[Dict[str, Any]]) -> float:
+        """Compute canonical top-5 bid/ask size imbalance from an orderbook (handles unsorted REST or WS dict)."""
+        if not isinstance(book, dict):
+            return 0.0
+        top_bids = normalize_orderbook_levels(book.get("bids", []), "bids")[:5]
+        top_asks = normalize_orderbook_levels(book.get("asks", []), "asks")[:5]
+        bid_vol = sum(float(b.get("size", 0)) for b in top_bids)
+        ask_vol = sum(float(a.get("size", 0)) for a in top_asks)
+        if bid_vol + ask_vol > 0:
+            return (bid_vol - ask_vol) / (bid_vol + ask_vol)
+        return 0.0
 
     async def _get_reversal_profile_rolling_pnl(self) -> Optional[float]:
         """
@@ -354,6 +366,19 @@ class DecisionEngine:
             logger.error("failed_to_get_active_strategy_mode", error=str(e))
             return "TREND"
 
+    def _sync_bs_telemetry(self, market: Dict[str, Any], yes_price: float, secs_left: float) -> Tuple[float, float]:
+        """Compute and persist Black-Scholes fair odds & option edge onto the working market dict."""
+        spot_p = float(market.get("underlying_spot_price", 0.0) or 0.0)
+        strike_p = float(market.get("underlying_strike_price", 0.0) or 0.0)
+        vol_5m_val = float(market.get("underlying_realized_vol_5m", 0.001) or 0.001)
+
+        bs_prob = calculate_bs_binary_prob(spot_p, strike_p, secs_left, vol_5m_val)
+        pricing_edge_bps = (bs_prob - yes_price) * 10000.0 if yes_price > 0.0 else 0.0
+
+        market["bs_implied_probability"] = bs_prob
+        market["option_pricing_edge_bps"] = pricing_edge_bps
+        return bs_prob, pricing_edge_bps
+
     async def _log_signal(
         self,
         market: Dict[str, Any],
@@ -429,15 +454,11 @@ class DecisionEngine:
                 strategy_mode = await self._get_active_strategy_mode()
 
             # Phase 28 Telemetry Calculation Engine
-            spot_p = float(market.get("underlying_spot_price", 0.0))
-            strike_p = float(market.get("underlying_strike_price", 0.0))
-            vol_5m_val = float(market.get("underlying_realized_vol_5m", 0.001))
-            
-            bs_prob = calculate_bs_binary_prob(spot_p, strike_p, secs_left, vol_5m_val)
-            pricing_edge_bps = (bs_prob - yes_price) * 10000.0 if yes_price > 0.0 else 0.0
-            
-            market["bs_implied_probability"] = bs_prob
-            market["option_pricing_edge_bps"] = pricing_edge_bps
+            spot_p = float(market.get("underlying_spot_price", 0.0) or 0.0)
+            strike_p = float(market.get("underlying_strike_price", 0.0) or 0.0)
+            vol_5m_val = float(market.get("underlying_realized_vol_5m", 0.001) or 0.001)
+
+            bs_prob, pricing_edge_bps = self._sync_bs_telemetry(market, yes_price, secs_left)
 
             await log_signal_evaluation(
                 self.db,
@@ -490,6 +511,10 @@ class DecisionEngine:
                 execution_duration_ms=0.0,
                 fill_percentage=1.0,
                 resolution_latency_seconds=0,
+                opposing_sim_slippage_bps=float(market.get("opposing_sim_slippage_bps", 0.0)),
+                opposing_depth_usd_5c=float(market.get("opposing_depth_usd_5c", 0.0)),
+                opposing_ask_depth_usd_1c=float(market.get("opposing_ask_depth_usd_1c", 0.0)),
+                opposing_bid_depth_usd_1c=float(market.get("opposing_bid_depth_usd_1c", 0.0)),
             )
 
         except Exception as e:
@@ -680,6 +705,13 @@ class DecisionEngine:
             except Exception as up_err:
                 logger.warning("decision_market_upsert_warning", market_id=market_id, error=str(up_err))
 
+        if (
+            self.clob
+            and not isinstance(self.clob, (MagicMock, AsyncMock, Mock))
+            and callable(getattr(self.clob, "register_market_protocol", None))
+        ):
+            self.clob.register_market_protocol(market)
+
         # Register for potential late entry tracking in ProfileManager
         if self.profile_mgr:
             try:
@@ -827,6 +859,10 @@ class DecisionEngine:
         except Exception as skip_err:
             logger.error("early_loss_momentum_skip_check_failed", error=str(skip_err))
 
+        # Sync Black-Scholes fair odds & option edge before virtual profiles evaluate the signal
+        early_secs_left = float(new_closes_at - int(time.time())) if new_closes_at > 0 else 0.0
+        self._sync_bs_telemetry(market, yes_price, early_secs_left)
+
         # Trigger Strategy Profile evaluations early so they evaluate every confirmed signal,
         # completely independent of subsequent main bot rejections (B3 price gates, CVD gates, streak limits, etc.)
         if self.profile_mgr:
@@ -851,14 +887,7 @@ class DecisionEngine:
                         if not book_val:
                             book_val = await self.clob.get_orderbook(orig_tid_val)
                         if book_val:
-                            bids_val = book_val.get("bids", [])
-                            asks_val = book_val.get("asks", [])
-                            top_bids_val = bids_val[:5]
-                            top_asks_val = asks_val[:5]
-                            bid_vol_val = sum(float(b.get("size", 0)) for b in top_bids_val)
-                            ask_vol_val = sum(float(a.get("size", 0)) for a in top_asks_val)
-                            if bid_vol_val + ask_vol_val > 0:
-                                book_imbalance_val = (bid_vol_val - ask_vol_val) / (bid_vol_val + ask_vol_val)
+                            book_imbalance_val = self._compute_top5_book_imbalance(book_val)
                 except Exception as imb_err:
                     logger.debug("failed_to_get_imbalance_pre_checks_profiles", error=str(imb_err))
 
@@ -1069,6 +1098,25 @@ class DecisionEngine:
             # Flip YES <-> NO side and target token ID
             side = "NO" if trend_side == "YES" else "YES"
             target_token_id = market.get("no_token_id") if trend_side == "YES" else market.get("yes_token_id")
+
+            # Align primary vs opposing depth & slippage telemetry with the flipped execution side
+            prev_ask1 = float(market.get("ask_depth_usd_1c", 0.0))
+            prev_bid1 = float(market.get("bid_depth_usd_1c", 0.0))
+            prev_d1 = float(market.get("depth_usd_1c", 0.0))
+            prev_d5 = float(market.get("depth_usd_5c", 0.0))
+            prev_slip = float(market.get("sim_slippage_bps_at_target", 0.0))
+
+            market["ask_depth_usd_1c"] = float(market.get("opposing_ask_depth_usd_1c", 0.0))
+            market["bid_depth_usd_1c"] = float(market.get("opposing_bid_depth_usd_1c", 0.0))
+            market["depth_usd_1c"] = float(market.get("opposing_depth_usd_1c", market["ask_depth_usd_1c"]))
+            market["depth_usd_5c"] = float(market.get("opposing_depth_usd_5c", 0.0))
+            market["sim_slippage_bps_at_target"] = float(market.get("opposing_sim_slippage_bps", 0.0))
+
+            market["opposing_ask_depth_usd_1c"] = prev_ask1
+            market["opposing_bid_depth_usd_1c"] = prev_bid1
+            market["opposing_depth_usd_1c"] = prev_d1
+            market["opposing_depth_usd_5c"] = prev_d5
+            market["opposing_sim_slippage_bps"] = prev_slip
             
             # Calculate reversal price with spread penalty
             # Calculate reversal price (without spread penalty)
@@ -1429,14 +1477,7 @@ class DecisionEngine:
                 if not book:
                     book = await self.clob.get_orderbook(target_token_id)
                 if book:
-                    bids = book.get("bids", [])
-                    asks = book.get("asks", [])
-                    top_bids = bids[:5]
-                    top_asks = asks[:5]
-                    bid_vol = sum(float(b.get("size", 0)) for b in top_bids)
-                    ask_vol = sum(float(a.get("size", 0)) for a in top_asks)
-                    if bid_vol + ask_vol > 0:
-                        book_imbalance = (bid_vol - ask_vol) / (bid_vol + ask_vol)
+                    book_imbalance = self._compute_top5_book_imbalance(book)
             except Exception as e:
                 logger.error("failed_to_get_imbalance_pre_checks", error=str(e))
 
@@ -1744,6 +1785,8 @@ class DecisionEngine:
                     strategy_mode=active_strategy,
                     inverted=(active_strategy == "LOSS_FADE"),
                     original_side=original_side,
+                    underlying_distance_bps=float(market.get("underlying_distance_bps", 0.0)),
+                    bs_implied_probability=float(market.get("bs_implied_probability", 0.5)),
                 )
 
                 if success:

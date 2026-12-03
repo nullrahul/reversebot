@@ -470,6 +470,7 @@ async def main():
         paper_trade=config.paper_trade,
         l1_auth=l1_auth,
         funder=config.poly_address,
+        gamma_api_url=config.gamma_api_url,
     )
 
     ws_client = WebSocketClient()
@@ -493,7 +494,7 @@ async def main():
     
     regime_tracker = RegimeTracker(runtime_config)
     
-    scanner = MarketScanner(runtime_config, gamma_client, ws_client, clob_client, db)
+    scanner = MarketScanner(runtime_config, gamma_client, ws_client, clob_client, db, binance_ws=binance_ws)
     validator = SignalValidator(runtime_config, clob_client, db, rejection_logger=rejection_logger)
     position_mgr = PositionManager(runtime_config, clob_client, db, ws_client=ws_client, gamma_client=gamma_client, skip_db=skip_db, scanner=scanner)
     decision = DecisionEngine(runtime_config, validator, position_mgr, clob_client, db, rejection_logger=rejection_logger, scanner=scanner, binance_ws=binance_ws, skip_db=skip_db, regime_tracker=regime_tracker)

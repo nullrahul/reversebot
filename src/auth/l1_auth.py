@@ -32,6 +32,20 @@ from src.logs.log_config import get_logger
 
 logger = get_logger("l1_auth")
 
+# Official Polygon Mainnet (chainId 137) settlement contracts and EIP-712 versions
+CTF_EXCHANGE_CONTRACT = "0xE111180000d2663C0091e4f400237545B87B996B"
+NEG_RISK_CTF_EXCHANGE_CONTRACT = "0xe2222d279d744050d28e00520010520000310F59"
+EXCHANGE_V3_CONTRACT = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+
+
+def resolve_domain_version(verifying_contract: str, domain_version: Optional[str] = None) -> str:
+    """Resolve the EIP-712 signing domain version for a Polymarket exchange contract."""
+    if domain_version is not None:
+        return str(domain_version)
+    if verifying_contract and verifying_contract.lower() == EXCHANGE_V3_CONTRACT.lower():
+        return "3"
+    return "2"
+
 
 # EIP-712 domain for Polymarket
 POLY_DOMAIN = {
@@ -165,28 +179,35 @@ class L1Auth:
 
         return self._address, signature
 
-    def sign_order(self, order_data: dict, verifying_contract: str = "0xE111180000d2663C0091e4f400237545B87B996B") -> str:
+    def sign_order(
+        self,
+        order_data: dict,
+        verifying_contract: str = CTF_EXCHANGE_CONTRACT,
+        domain_version: Optional[str] = None,
+    ) -> str:
         """
-        Sign a V2 order with EIP-712 for CLOB submission.
+        Sign a CLOB V2/V3 order with EIP-712 for CLOB submission.
 
         Args:
-            order_data: Order fields to sign (matching V2 types)
-            verifying_contract: The verifying contract address (defaults to standard V2 exchange)
+            order_data: Order fields to sign (matching CTFExchangeV2 / ExchangeV3 Order struct)
+            verifying_contract: The verifying exchange contract address
+            domain_version: Optional explicit EIP-712 domain version ("3" for ExchangeV3, "2" for CTF)
 
         Returns:
             Hex signature string
         """
-        # Ensure verifying_contract is checksummed (cached per contract)
-        if verifying_contract not in self._domain_cache:
-            contract_addr = to_checksum_address(verifying_contract)
-            self._domain_cache[verifying_contract] = {
+        resolved_version = resolve_domain_version(verifying_contract, domain_version)
+        contract_addr = to_checksum_address(verifying_contract)
+        cache_key = (contract_addr.lower(), resolved_version)
+        if cache_key not in self._domain_cache:
+            self._domain_cache[cache_key] = {
                 "name": "Polymarket CTF Exchange",
-                "version": "2",
+                "version": resolved_version,
                 "chainId": self._chain_id,
                 "verifyingContract": contract_addr,
             }
-        
-        domain = self._domain_cache[verifying_contract]
+
+        domain = self._domain_cache[cache_key]
         
         typed_data = {
             "types": ORDER_EIP712_TYPES,

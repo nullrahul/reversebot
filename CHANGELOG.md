@@ -1,5 +1,42 @@
 # RuFlo V3 Changelog & Strategic Guard History
 
+## [2026-12-02 20:22 IST] — Fix Inverted REST Orderbook Sorting ($0.999 Trap) & Upgrade Polymarket Protocol V2 (ExchangeV3) Support
+- **Timestamp**: 2026-12-02 20:22 IST
+- **Action Taken**:
+  - **Inverted Orderbook Fix**: Added `normalize_orderbook_levels`, `normalize_orderbook`, and `get_best_book_price` helpers in `src/api/clob_client.py` to parse both REST list and WebSocket dict book shapes and always sort `bids` descending (highest/best bid first) and `asks` ascending (lowest/best ask first). Applied normalization in `ClobClient.get_orderbook`, `ClobClient.get_available_volume_at_ask`, `ClobClient.get_current_price`, `DecisionEngine._get_live_price_with_fallback`, `DecisionEngine._compute_top5_book_imbalance` (replacing duplicated top-5 imbalance blocks in `src/strategy/decision.py`), `SignalValidator.validate` (`src/strategy/validator.py`), and `PositionManager.open_position._get_live_ask_price` (`src/strategy/position_mgr.py`).
+  - **Polymarket Protocol V2 (ExchangeV3) Support**:
+    - Added official Polygon contract constants (`CTF_EXCHANGE_CONTRACT`, `NEG_RISK_CTF_EXCHANGE_CONTRACT`, `EXCHANGE_V3_CONTRACT = 0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`) and `resolve_domain_version` (`"3"` for ExchangeV3, `"2"` for V1/CTF) in `src/auth/l1_auth.py`, updating `L1Auth.sign_order` domain caching by `(contract, domain_version)`.
+    - Updated `GammaClient._parse_market` (`src/api/gamma_client.py`) to strictly select `positionIds` (validating decimal IDs) for `version == "v2"`, select `clobTokenIds` for `version == "v1"`, reject unsupported versions, and emit `protocol_version` and `neg_risk`.
+    - Added `protocol_version` and `neg_risk` columns to `markets` in `src/db/schema.sql`, `src/db/migrations/v0019_add_market_protocol_version.sql`, and `upsert_market` (`src/db/queries.py`).
+    - Added per-token protocol registry (`register_token_protocol`, `register_market_protocol`, `resolve_exchange_config`, live uncached Gamma lookup `_ensure_token_protocol`) in `src/api/clob_client.py`, wiring `get_market_info`, `place_order`, `get_token_balance` (`CONDITIONAL-V2` vs `CONDITIONAL`), and `get_account_balance` (`ExchangeV3` vs `CTF` collateral allowances), plus `gamma_api_url` in `src/main.py` and updated `src/wallet_balance.py`.
+    - Propagated `protocol_version` and `neg_risk` through `MarketScanner` (`src/strategy/scanner.py`), `DecisionEngine` (`src/strategy/decision.py`), and `PositionManager` (`open_position` and `_close_position` in `src/strategy/position_mgr.py`) without changing `place_order` mock call signatures.
+  - Added 9 regression tests in `tests/test_polymarket_v2_and_book.py`.
+- **The Problem**:
+  1. Polymarket CLOB REST `/book` returns `asks` descending (`0.999` first, `0.01` last) and `bids` ascending (`0.001` first), causing `asks[0]`/`bids[0]` readers and `[:5]` imbalance slices to treat `0.999`/`0.001` dust levels as top-of-book (caught in live logs as `"Fallback REST price retrieved: 0.999"`).
+  2. Live 5m/15m crypto markets migrated to Polymarket Protocol V2 (`version: "v2"`, `positionIds`, `ExchangeV3`, EIP-712 domain version `"3"`, `asset_type=CONDITIONAL-V2`), whereas the codebase still defaulted to V1 `clobTokenIds`, CTF Exchange `0xE111...` (`version: "2"`), and `asset_type=CONDITIONAL`.
+- **The Root Cause**:
+  - Multiple orderbook readers assumed REST `/book` returned pre-sorted levels (`bids[0]`/`asks[0]`), and market metadata stopped at CTFExchangeV2 (`0xE111...`, `version="2"`) without tracking per-market `protocol_version`.
+- **The Solution**:
+  - Canonical orderbook sorting + `min`/`max` top-of-book selection on every REST/WS book path, plus full dual V1/V2 (`ExchangeV3`) routing across Gamma discovery, SQLite `markets` persistence, CLOB signing, and conditional/collateral balance checks. Fee math left unchanged per explicit user direction (`228 / 228` tests passing locally).
+
+## [2026-12-02 19:26 IST] — Fix Live Spot Price, Per-Asset Strike, BS Odds & Dual-Sided Orderbook Depth Telemetry
+- **Timestamp**: 2026-12-02 19:26 IST
+- **Action Taken**:
+  - Updated `MarketScanner` (`src/strategy/scanner.py`) and `src/main.py` to wire `binance_ws` directly into `MarketScanner`, read live spot prices via `binance_ws.get_last_price(symbol)`, continuously stream 1-second spot ticks into rolling volatility/velocity buffers, properly horizon-scale `_get_realized_volatility` to match 5-minute/1-hour annualization, and lock/carry forward per-asset (`BTC`, `ETH`, `SOL`) Binance candle-open strike prices (`_fetch_candle_open_price` + `_candle_open_prices` cache) across 10s Gamma refreshes.
+  - Updated `MarketScanner` (`src/strategy/scanner.py`) and `DecisionEngine` (`src/strategy/decision.py`) to compute and preserve orderbook depth and FAK sweep slippage on **both** the trend token and the opposing/reversal token, automatically aligning `ask_depth_usd_1c`, `bid_depth_usd_1c`, `depth_usd_1c`, `depth_usd_5c`, and `sim_slippage_bps_at_target` with flipped `REVERSAL`/`LOSS_FADE` sides while storing the counterparty in `opposing_*` columns.
+  - Synchronized Black-Scholes `bs_implied_probability` and `option_pricing_edge_bps` before `ProfileManager.evaluate_and_trigger` and forwarded `underlying_distance_bps` / `bs_implied_probability` into `PositionManager.open_position` and `create_position` (`positions`/`paper_positions`).
+  - Wired per-profile side-matched `ask_depth_usd_1c`, `depth_usd_5c`, and `sim_slippage_bps` into `ProfileManager._trigger_virtual_trade` -> `PositionManager.open_profile_position` -> `create_profile_position` (`profile_positions`).
+  - Added schema columns and instant metadata migration `src/db/migrations/v0018_add_opposing_depth_telemetry.sql` (`src/db/schema.sql`, `src/db/queries.py`).
+  - Added regression tests in `tests/test_telemetry_expansion.py`.
+- **The Problem**:
+  - Live `underlying_spot_price`, `underlying_distance_bps`, and `bs_implied_probability` were stuck at dead defaults (`0.0 / 0.0 / 0.5`) because the scanner queried a nonexistent `btc_price`/`eth_price` attribute instead of `binance_ws.get_last_price()`, `markets.btc_price_at_market_open` stored BTC prices onto ETH markets before candles opened, and virtual profiles ran before BS odds were computed.
+  - Orderbook depth and slippage in `signals` were always recorded on the trend token even when `REVERSAL` flipped sides, throwing away the reversal token's depth/slippage.
+- **The Root Cause**:
+  1. Legacy attribute lookup (`getattr(binance_ws, f"{coin}_price", 0.0)`) returned `0.0`; `_discovery_loop` fetched only `BTCUSDT` at discovery time; `_get_realized_volatility` returned unscaled per-tick vol instead of 5m horizon vol.
+  2. `scanner.py` computed depth only for `target_side` and discarded the opposite side's FAK sweep slippage; `decision.py` flipped `side` without updating depth/slippage telemetry or pre-computing `bs_implied_probability`.
+- **The Solution**:
+  - Purely observational telemetry fixes with zero changes to trading rules, entry/exit gates, risk checks, or position sizing.
+
 ## [2026-11-29 13:46 IST] — Cascade Post-Fill Cooldown Removal & SQLite Signals/Profile Query Stall Fix
 - **Timestamp**: 2026-11-29 13:46 IST
 - **Action Taken**:

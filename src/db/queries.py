@@ -210,8 +210,8 @@ async def upsert_market(db: aiosqlite.Connection, market: Dict[str, Any]) -> Non
                 yes_volume_24h, total_volume, resolution_source,
                 closes_at, last_scanned_at, is_flagged, flag_reason,
                 last_seen_above_threshold, consecutive_cycles_above,
-                btc_price_at_market_open
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                btc_price_at_market_open, protocol_version, neg_risk
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(market_id) DO UPDATE SET
                 condition_id = excluded.condition_id,
                 yes_token_id = excluded.yes_token_id,
@@ -231,7 +231,9 @@ async def upsert_market(db: aiosqlite.Connection, market: Dict[str, Any]) -> Non
                 flag_reason = excluded.flag_reason,
                 last_seen_above_threshold = excluded.last_seen_above_threshold,
                 consecutive_cycles_above = excluded.consecutive_cycles_above,
-                btc_price_at_market_open = COALESCE(markets.btc_price_at_market_open, excluded.btc_price_at_market_open)
+                btc_price_at_market_open = COALESCE(markets.btc_price_at_market_open, excluded.btc_price_at_market_open),
+                protocol_version = COALESCE(excluded.protocol_version, markets.protocol_version),
+                neg_risk = COALESCE(excluded.neg_risk, markets.neg_risk)
             """,
             (
                 market["market_id"],
@@ -254,6 +256,8 @@ async def upsert_market(db: aiosqlite.Connection, market: Dict[str, Any]) -> Non
                 market.get("last_seen_above_threshold"),
                 market.get("consecutive_cycles_above", 0),
                 market.get("btc_price_at_market_open"),
+                market.get("protocol_version") or "v1",
+                1 if market.get("neg_risk") else 0,
             ),
         )
         await commit_with_retry(db)
@@ -333,6 +337,8 @@ async def create_position(
     bankroll_at_entry: float = 0.0,
     persistence_score: float = 0.0,
     strategy_mode: str = 'TREND',
+    underlying_distance_bps: float = 0.0,
+    bs_implied_probability: float = 0.5,
 ) -> str:
     """
     Create a new position with status PENDING.
@@ -398,8 +404,9 @@ async def create_position(
                     book_imbalance_at_entry, cvd_60s_at_entry, correlated_position_open,
                     seconds_to_close_at_entry, market_age_at_entry_pct,
                     hour_utc, hour_et, day_of_week, is_weekend, session, bankroll_at_entry,
-                    window_minutes, symbol, persistence_score, strategy_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    window_minutes, symbol, persistence_score, strategy_mode,
+                    underlying_distance_bps, bs_implied_probability
+                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     position_id,
@@ -431,6 +438,8 @@ async def create_position(
                     symbol,
                     persistence_score,
                     strategy_mode,
+                    underlying_distance_bps,
+                    bs_implied_probability,
                 ),
             )
         else:
@@ -445,8 +454,9 @@ async def create_position(
                     book_imbalance_at_entry, cvd_60s_at_entry, correlated_position_open,
                     seconds_to_close_at_entry, market_age_at_entry_pct,
                     hour_utc, hour_et, day_of_week, is_weekend, session, bankroll_at_entry,
-                    window_minutes, symbol, persistence_score, strategy_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    window_minutes, symbol, persistence_score, strategy_mode,
+                    underlying_distance_bps, bs_implied_probability
+                ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     position_id,
@@ -478,6 +488,8 @@ async def create_position(
                     symbol,
                     persistence_score,
                     strategy_mode,
+                    underlying_distance_bps,
+                    bs_implied_probability,
                 ),
             )
         await commit_with_retry(db)
@@ -1011,6 +1023,10 @@ async def log_signal_evaluation(
     execution_duration_ms: float = 0.0,
     fill_percentage: float = 1.0,
     resolution_latency_seconds: int = 0,
+    opposing_sim_slippage_bps: float = 0.0,
+    opposing_depth_usd_5c: float = 0.0,
+    opposing_ask_depth_usd_1c: float = 0.0,
+    opposing_bid_depth_usd_1c: float = 0.0,
 ) -> int:
     """Log every signal evaluation (accepted or rejected) for guard auditing."""
     async with get_db_lock(db):
@@ -1029,8 +1045,9 @@ async def log_signal_evaluation(
                 underlying_strike_price, underlying_spot_price, underlying_distance_bps, underlying_spot_velocity_10s,
                 underlying_realized_vol_5m, underlying_realized_vol_1h, sim_slippage_bps_at_target, depth_usd_1c,
                 depth_usd_5c, book_imbalance_momentum_10s, ask_depth_usd_1c, bid_depth_usd_1c, bs_implied_probability,
-                option_pricing_edge_bps, execution_attempts, execution_duration_ms, fill_percentage, resolution_latency_seconds
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                option_pricing_edge_bps, execution_attempts, execution_duration_ms, fill_percentage, resolution_latency_seconds,
+                opposing_sim_slippage_bps, opposing_depth_usd_5c, opposing_ask_depth_usd_1c, opposing_bid_depth_usd_1c
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 market_id,
@@ -1082,6 +1099,10 @@ async def log_signal_evaluation(
                 execution_duration_ms,
                 fill_percentage,
                 resolution_latency_seconds,
+                opposing_sim_slippage_bps,
+                opposing_depth_usd_5c,
+                opposing_ask_depth_usd_1c,
+                opposing_bid_depth_usd_1c,
             ),
         )
         await commit_with_retry(db)
@@ -1404,6 +1425,9 @@ async def create_profile_position(
     underlying_distance_bps: float = 0.0,
     bs_implied_probability: float = 0.5,
     realized_vol_5m: float = 0.0,
+    ask_depth_usd_1c: float = 0.0,
+    depth_usd_5c: float = 0.0,
+    sim_slippage_bps: float = 0.0,
 ) -> str:
     """Create a new virtual position for a profile with status OPEN."""
     import datetime
@@ -1463,8 +1487,9 @@ async def create_profile_position(
                 seconds_to_close_at_entry, market_age_at_entry_pct,
                 hour_utc, hour_et, day_of_week, is_weekend, session, bankroll_at_entry,
                 window_minutes, symbol, persistence_score, strategy_mode, profile_name,
-                underlying_distance_bps, bs_implied_probability, realized_vol_5m
-            ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                underlying_distance_bps, bs_implied_probability, realized_vol_5m,
+                ask_depth_usd_1c, depth_usd_5c, sim_slippage_bps
+            ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 position_id,
@@ -1500,6 +1525,9 @@ async def create_profile_position(
                 underlying_distance_bps,
                 bs_implied_probability,
                 realized_vol_5m,
+                ask_depth_usd_1c,
+                depth_usd_5c,
+                sim_slippage_bps,
             ),
         )
         await commit_with_retry(db)

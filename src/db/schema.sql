@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS markets (
     btc_price_at_market_open REAL,
     -- confirmation tracking
     last_seen_above_threshold INTEGER,  -- unix timestamp when first seen above threshold
-    consecutive_cycles_above  INTEGER DEFAULT 0
+    consecutive_cycles_above  INTEGER DEFAULT 0,
+    protocol_version    TEXT DEFAULT 'v1',
+    neg_risk            INTEGER DEFAULT 0
 );
 
 -- Positions: every trade the bot opens or considers
@@ -180,6 +182,9 @@ CREATE TABLE IF NOT EXISTS profile_positions (
     bs_implied_probability    REAL DEFAULT 0.5,
     resolution_latency_seconds INTEGER DEFAULT 0,
     realized_vol_5m           REAL DEFAULT 0.0,
+    ask_depth_usd_1c          REAL DEFAULT 0.0,
+    depth_usd_5c              REAL DEFAULT 0.0,
+    sim_slippage_bps          REAL DEFAULT 0.0,
     
     -- Profile identifier
     profile_name              TEXT NOT NULL
@@ -318,7 +323,11 @@ CREATE TABLE IF NOT EXISTS signals (
     execution_attempts            INTEGER DEFAULT 1,
     execution_duration_ms         REAL DEFAULT 0.0,
     fill_percentage               REAL DEFAULT 1.0,
-    resolution_latency_seconds    INTEGER DEFAULT 0
+    resolution_latency_seconds    INTEGER DEFAULT 0,
+    opposing_sim_slippage_bps     REAL DEFAULT 0.0,
+    opposing_depth_usd_5c         REAL DEFAULT 0.0,
+    opposing_ask_depth_usd_1c     REAL DEFAULT 0.0,
+    opposing_bid_depth_usd_1c     REAL DEFAULT 0.0
 );
 
 -- Market regimes: snapshots aggregate market context every 60s

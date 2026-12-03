@@ -580,9 +580,26 @@ class GammaClient:
             if starts_at_ts is None and closes_at_ts and window_minutes:
                 starts_at_ts = closes_at_ts - (window_minutes * 60)
 
+            raw_version = raw.get("version")
+            if raw_version is not None and str(raw_version).strip() != "":
+                protocol_version = str(raw_version).strip().lower()
+                if protocol_version not in ("v1", "v2"):
+                    logger.warning(
+                        "unsupported_market_protocol_version",
+                        market_id=str(market_id),
+                        version=raw_version,
+                    )
+                    return None
+            else:
+                protocol_version = "v1"
+
+            neg_risk = bool(raw.get("negRisk", False))
+
             yes_token_id = None
             no_token_id = None
-            raw_token_ids = raw.get("clobTokenIds", "[]")
+            raw_token_ids = (
+                raw.get("positionIds") if protocol_version == "v2" else raw.get("clobTokenIds", "[]")
+            )
             token_ids = []
             if isinstance(raw_token_ids, str):
                 try:
@@ -591,17 +608,25 @@ class GammaClient:
                     pass
             else:
                 token_ids = raw_token_ids
-                
+
+            if protocol_version == "v2" and (not isinstance(token_ids, list) or len(token_ids) < 2):
+                return None
+
             if isinstance(token_ids, list) and len(token_ids) >= 2 and len(outcomes) >= 2:
                 for idx, outcome in enumerate(outcomes):
                     label = str(outcome).upper()
+                    tid_str = str(token_ids[idx]).strip() if token_ids[idx] is not None else ""
+                    if not tid_str:
+                        continue
                     if label in ["YES", "UP"]:
-                        yes_token_id = str(token_ids[idx])
+                        yes_token_id = tid_str
                     elif label in ["NO", "DOWN"]:
-                        no_token_id = str(token_ids[idx])
-                        
+                        no_token_id = tid_str
+
                 # SAFETY: If we couldn't definitively map both by label, abort
                 if yes_token_id is None or no_token_id is None:
+                    return None
+                if protocol_version == "v2" and (not yes_token_id.isdigit() or not no_token_id.isdigit()):
                     return None
 
             return {
@@ -609,6 +634,8 @@ class GammaClient:
                 "condition_id": condition_id,
                 "yes_token_id": yes_token_id,
                 "no_token_id": no_token_id,
+                "protocol_version": protocol_version,
+                "neg_risk": neg_risk,
                 "question": raw.get("question", ""),
                 "slug": raw.get("slug", ""),
                 "event_id": str(raw.get("event_id", "")),

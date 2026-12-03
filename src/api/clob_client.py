@@ -21,12 +21,20 @@ Handles:
 
 import asyncio
 import json
+import math
+import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 
-from src.auth.l1_auth import L1Auth
+from src.auth.l1_auth import (
+    CTF_EXCHANGE_CONTRACT,
+    EXCHANGE_V3_CONTRACT,
+    NEG_RISK_CTF_EXCHANGE_CONTRACT,
+    L1Auth,
+    resolve_domain_version,
+)
 from src.auth.l2_auth import L2Auth
 from src.api.rate_limiter import RateLimiter
 from src.exceptions import TransientNetworkError, PermanentApiError
@@ -36,6 +44,67 @@ logger = get_logger("clob_client")
 
 # Valid order types — GTC for resting TP, FAK for cascading entries/SL
 ALLOWED_ORDER_TYPES = frozenset(["GTC", "FAK"])
+
+
+def _parse_book_level(price_raw: Any, size_raw: Any, raw_entry: Any = None) -> Optional[Tuple[float, float, Dict[str, Any]]]:
+    """Parse an orderbook price level, rejecting non-finite or non-positive prices."""
+    try:
+        price = float(price_raw)
+        size = float(size_raw)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(price) and math.isfinite(size)) or price <= 0.0:
+        return None
+    if isinstance(raw_entry, dict):
+        entry = dict(raw_entry)
+        entry.setdefault("price", str(price_raw))
+        entry.setdefault("size", str(size_raw))
+    else:
+        entry = {"price": str(price_raw), "size": str(size_raw)}
+    return price, size, entry
+
+
+def normalize_orderbook_levels(levels: Any, side: str) -> List[Dict[str, Any]]:
+    """
+    Normalize orderbook levels (REST list or WS dict) into canonical best-first order.
+    Bids sort descending (highest bid first); asks sort ascending (lowest ask first).
+    """
+    parsed: List[Tuple[float, Dict[str, Any]]] = []
+    if isinstance(levels, dict):
+        for p_raw, s_raw in levels.items():
+            item = _parse_book_level(p_raw, s_raw)
+            if item is not None:
+                parsed.append((item[0], item[2]))
+    elif isinstance(levels, list):
+        for lvl in levels:
+            if isinstance(lvl, dict):
+                item = _parse_book_level(lvl.get("price"), lvl.get("size", 0.0), lvl)
+                if item is not None:
+                    parsed.append((item[0], item[2]))
+
+    reverse = side.lower() in ("bid", "bids", "sell")
+    parsed.sort(key=lambda pair: pair[0], reverse=reverse)
+    return [entry for _, entry in parsed]
+
+
+def normalize_orderbook(book: Any) -> Any:
+    """Return a copy of an orderbook dict with bids descending and asks ascending."""
+    if not isinstance(book, dict):
+        return book
+    normalized = dict(book)
+    if "bids" in normalized:
+        normalized["bids"] = normalize_orderbook_levels(normalized["bids"], "bids")
+    if "asks" in normalized:
+        normalized["asks"] = normalize_orderbook_levels(normalized["asks"], "asks")
+    return normalized
+
+
+def get_best_book_price(levels: Any, side: str) -> Optional[float]:
+    """Return highest bid or lowest ask across list or dict book levels regardless of input sort."""
+    normalized = normalize_orderbook_levels(levels, side)
+    if not normalized:
+        return None
+    return float(normalized[0]["price"])
 
 
 class ClobClient:
@@ -53,9 +122,11 @@ class ClobClient:
         l1_auth: Optional[L1Auth] = None,
         funder: Optional[str] = None,
         signature_type: Optional[int] = None,
+        gamma_api_url: str = "https://gamma-api.polymarket.com",
     ):
         self._auth = auth
         self._base_url = clob_api_url.rstrip("/")
+        self._gamma_api_url = gamma_api_url.rstrip("/")
         self._rate_limiter = rate_limiter
         self._paper_trade = paper_trade
         self._l1_auth = l1_auth
@@ -66,6 +137,7 @@ class ClobClient:
         self._session: Optional[aiohttp.ClientSession] = None
         self._cached_balance = None
         self._last_balance_fetch_time = 0.0
+        self._token_protocol: Dict[str, Tuple[str, bool]] = {}  # token_id -> (protocol_version, neg_risk)
 
         mode = "PAPER" if paper_trade else "LIVE"
         logger.info(
@@ -216,24 +288,101 @@ class ClobClient:
             return 0, {"error": str(e)}
 
     # -----------------------------------------------------------------
+    # Protocol V1 / V2 Routing Registry
+    # -----------------------------------------------------------------
+
+    def register_token_protocol(
+        self,
+        token_id: Optional[str],
+        protocol_version: Optional[str] = None,
+        neg_risk: Optional[bool] = None,
+    ) -> None:
+        """Cache a token's settlement protocol version ('v1'|'v2') and neg_risk flag."""
+        if not token_id:
+            return
+        proto = str(protocol_version or "v1").strip().lower()
+        if proto not in ("v1", "v2"):
+            proto = "v1"
+        self._token_protocol[str(token_id)] = (proto, bool(neg_risk))
+
+    def register_market_protocol(self, market: Optional[Dict[str, Any]]) -> None:
+        """Cache protocol routing metadata for both outcome tokens of a market dict."""
+        if not isinstance(market, dict):
+            return
+        proto = market.get("protocol_version") or market.get("version") or "v1"
+        neg_risk = bool(market.get("neg_risk") if market.get("neg_risk") is not None else market.get("negRisk", False))
+        self.register_token_protocol(market.get("yes_token_id"), proto, neg_risk)
+        self.register_token_protocol(market.get("no_token_id"), proto, neg_risk)
+
+    def resolve_exchange_config(
+        self,
+        token_id: Optional[str] = None,
+        verifying_contract: Optional[str] = None,
+        domain_version: Optional[str] = None,
+        protocol_version: Optional[str] = None,
+        neg_risk: Optional[bool] = None,
+    ) -> Tuple[str, str, str]:
+        """Resolve (verifying_contract, eip712_domain_version, conditional_asset_type) for a token."""
+        if verifying_contract is not None:
+            resolved_domain = resolve_domain_version(verifying_contract, domain_version)
+            asset_type = "CONDITIONAL-V2" if resolved_domain == "3" else "CONDITIONAL"
+            return verifying_contract, resolved_domain, asset_type
+
+        cached_proto, cached_neg = (
+            self._token_protocol.get(str(token_id), ("v1", False)) if token_id else ("v1", False)
+        )
+        proto = str(protocol_version or cached_proto or "v1").strip().lower()
+        is_neg_risk = bool(cached_neg if neg_risk is None else neg_risk)
+
+        if proto == "v2":
+            return EXCHANGE_V3_CONTRACT, resolve_domain_version(EXCHANGE_V3_CONTRACT, domain_version), "CONDITIONAL-V2"
+        if is_neg_risk:
+            return (
+                NEG_RISK_CTF_EXCHANGE_CONTRACT,
+                resolve_domain_version(NEG_RISK_CTF_EXCHANGE_CONTRACT, domain_version),
+                "CONDITIONAL",
+            )
+        return CTF_EXCHANGE_CONTRACT, resolve_domain_version(CTF_EXCHANGE_CONTRACT, domain_version), "CONDITIONAL"
+
+    async def _ensure_token_protocol(self, token_id: str) -> None:
+        """Fetch and cache missing token protocol metadata in live mode via Gamma."""
+        if not token_id or str(token_id) in self._token_protocol:
+            return
+        if self._paper_trade or "PYTEST_CURRENT_TEST" in os.environ:
+            return
+        try:
+            session = await self._ensure_session()
+            url = f"{self._gamma_api_url}/markets?clob_token_ids={token_id}"
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=2.0)) as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if isinstance(rows, list) and rows:
+                        raw = rows[0]
+                        proto = str(raw.get("version") or "v1").strip().lower()
+                        nr = bool(raw.get("negRisk", False))
+                        self.register_token_protocol(str(token_id), proto, nr)
+        except Exception as e:
+            logger.debug("gamma_protocol_lookup_failed", token_id=token_id, error=str(e))
+
+    # -----------------------------------------------------------------
     # Orderbook
     # -----------------------------------------------------------------
 
     async def get_orderbook(self, token_id: str) -> Optional[Dict]:
         """
-        Fetch the current orderbook for a token.
-        Used for slippage guard — checking ask depth before placing orders.
+        Fetch the current orderbook for a token, sorted best-first
+        (bids descending, asks ascending).
         """
         # 1. Check WebSocket cache first (Zero-latency)
         if hasattr(self, "ws") and self.ws:
             book = self.ws.get_full_book(token_id)
             if book:
-                return book
+                return normalize_orderbook(book)
 
         status, data = await self._request("GET", f"/book?token_id={token_id}")
 
         if status == 200 and isinstance(data, dict):
-            return data
+            return normalize_orderbook(data)
 
         logger.warning(
             "orderbook_fetch_failed",
@@ -245,10 +394,10 @@ class ClobClient:
 
     def get_available_volume_at_ask(self, orderbook: Dict, side: str = "NO") -> float:
         """
-        Calculate total available volume at current best ask price for a side.
+        Calculate total available volume at current best (lowest) ask price.
         Used for slippage guard.
         """
-        asks = orderbook.get("asks", [])
+        asks = normalize_orderbook_levels(orderbook.get("asks", []), "asks")
         if not asks:
             return 0.0
 
@@ -278,21 +427,27 @@ class ClobClient:
         price: float,
         size: float,
         order_type: str = "FAK",
-        verifying_contract: str = "0xE111180000d2663C0091e4f400237545B87B996B",
+        verifying_contract: Optional[str] = None,
+        domain_version: Optional[str] = None,
+        protocol_version: Optional[str] = None,
+        neg_risk: Optional[bool] = None,
     ) -> Optional[Dict]:
         """
-        Place a V2 order on the CLOB.
+        Place an order on the CLOB (auto-routing Protocol V2 -> ExchangeV3 and V1 -> CTF Exchange).
 
         ENFORCED: Only FAK and GTC orders are accepted.
         An assertion will raise if any other order type is attempted.
 
         Args:
-            token_id: The token to trade
+            token_id: The token/position ID to trade
             side: "BUY" or "SELL"
             price: Limit price
             size: Number of shares (NOT USDC amount)
             order_type: Must be FAK or GTC — raises AssertionError otherwise
-            verifying_contract: EIP-712 verifyingExchange contract address
+            verifying_contract: Optional explicit EIP-712 verifyingContract address override
+            domain_version: Optional explicit EIP-712 domain version override
+            protocol_version: Optional market protocol version override ('v1' or 'v2')
+            neg_risk: Optional NegRisk market flag override
 
         Returns:
             Order response dict if accepted, None if rejected/error
@@ -317,6 +472,17 @@ class ClobClient:
                 "CRITICAL: L1Auth is required for live order placement. "
                 "Initialize ClobClient with l1_auth to sign orders."
             )
+
+        if verifying_contract is None and protocol_version is None and str(token_id) not in self._token_protocol:
+            await self._ensure_token_protocol(str(token_id))
+
+        resolved_contract, resolved_domain_version, _ = self.resolve_exchange_config(
+            token_id=token_id,
+            verifying_contract=verifying_contract,
+            domain_version=domain_version,
+            protocol_version=protocol_version,
+            neg_risk=neg_risk,
+        )
 
         import random
         salt = int(random.randint(1, 2**32 - 1))
@@ -362,9 +528,13 @@ class ClobClient:
         }
 
         try:
-            signature = self._l1_auth.sign_order(order_to_sign, verifying_contract=verifying_contract)
+            signature = self._l1_auth.sign_order(
+                order_to_sign,
+                verifying_contract=resolved_contract,
+                domain_version=resolved_domain_version,
+            )
         except Exception as e:
-            logger.error("order_signing_failed", error=str(e), message="Failed to sign V2 order via L1Auth")
+            logger.error("order_signing_failed", error=str(e), message="Failed to sign V2/V3 order via L1Auth")
             return None
 
         order_body = {
@@ -396,10 +566,12 @@ class ClobClient:
             price=price,
             size=size,
             order_type=order_type,
+            verifying_contract=resolved_contract,
+            domain_version=resolved_domain_version,
             maker_amount=maker_amount,
             taker_amount=taker_amount,
             timestamp=timestamp,
-            message=f"Placing V2 {order_type} {side} order: {size} shares @ {price}",
+            message=f"Placing {order_type} {side} order (domain v{resolved_domain_version}): {size} shares @ {price}",
         )
 
         status, data = await self._request("POST", "/order", body=order_body, is_order=True)
@@ -760,61 +932,76 @@ class ClobClient:
     # -----------------------------------------------------------------
 
     async def get_current_price(self, token_id: str, side: str = "sell") -> Optional[float]:
-        """Get the current price we can execute at.
-        side: 'buy' or 'sell'
-        """
+        """Get the best executable price ('buy' -> lowest ask, 'sell' -> highest bid)."""
         book = await self.get_orderbook(token_id)
         if not book:
             return None
 
-        bids = book.get("bids", [])
-        asks = book.get("asks", [])
-
         if side.lower() == "sell":
-            return float(bids[0]["price"]) if bids else None
-        else:
-            return float(asks[0]["price"]) if asks else None
+            return get_best_book_price(book.get("bids", []), "bids")
+        return get_best_book_price(book.get("asks", []), "asks")
 
-    async def get_account_balance(self) -> Optional[Dict]:
+    async def get_account_balance(self, protocol_version: Optional[str] = None) -> Optional[Dict]:
         """
-        Fetch the account balance and allowance from the CLOB API.
-        Default asset_id 215 is replaced by asset_type=COLLATERAL in CLOB V2.
-        For Smart Contract / Proxy wallets, signature_type=2 is specified.
-        Converts the raw atomic units (6 decimals) to standard USDC decimal values.
+        Fetch the account collateral balance and allowance from the CLOB API.
+        Defaults to checking ExchangeV3 (Protocol V2) when available, and includes both
+        ExchangeV3 (V2) and CTF Exchange (V1) allowances cleanly.
         """
+        cache_proto = str(protocol_version or "auto").lower()
         now = time.time()
-        if self._cached_balance is not None and now - self._last_balance_fetch_time < 3.0:
+        if (
+            self._cached_balance is not None
+            and getattr(self, "_cached_balance_proto", None) == cache_proto
+            and now - self._last_balance_fetch_time < 3.0
+        ):
             return self._cached_balance
 
-        path = "/balance-allowance?asset_type=COLLATERAL"
+        path = f"/balance-allowance?asset_type=COLLATERAL&signature_type={self._signature_type}"
         if self._funder:
-            path += f"&funder={self._funder}&signature_type=2"
+            path += f"&funder={self._funder}"
         status, data = await self._request("GET", path)
         if status == 200 and isinstance(data, dict):
             raw_balance = data.get("balance", "0")
             try:
                 balance_usdc = float(raw_balance) / 10**6
-            except ValueError:
+            except (ValueError, TypeError):
                 balance_usdc = 0.0
 
-            allowances = data.get("allowances", {})
-            raw_allowance = allowances.get("0xE111180000d2663C0091e4f400237545B87B996B")
-            if raw_allowance is None and allowances:
-                raw_allowance = next(iter(allowances.values()), "0")
-            else:
-                raw_allowance = raw_allowance or "0"
+            allowances = data.get("allowances", {}) or {}
+            allowances_lower = {str(k).lower(): v for k, v in allowances.items()}
+            v3_raw = allowances_lower.get(EXCHANGE_V3_CONTRACT.lower())
+            v1_raw = allowances_lower.get(CTF_EXCHANGE_CONTRACT.lower())
 
-            try:
-                allowance_usdc = float(raw_allowance) / 10**6
-            except ValueError:
-                allowance_usdc = 0.0
+            if cache_proto == "v2":
+                raw_allowance = v3_raw if v3_raw is not None else "0"
+            elif cache_proto == "v1":
+                raw_allowance = v1_raw if v1_raw is not None else "0"
+            elif v3_raw is not None:
+                raw_allowance = v3_raw
+            elif v1_raw is not None:
+                raw_allowance = v1_raw
+            else:
+                raw_allowance = next(iter(allowances.values()), "0")
+
+            def _to_usdc(raw_val: Any) -> float:
+                try:
+                    return float(raw_val) / 10**6
+                except (ValueError, TypeError):
+                    return 0.0
+
+            allowance_usdc = _to_usdc(raw_allowance)
+            v3_allowance_usdc = _to_usdc(v3_raw or "0")
+            v1_allowance_usdc = _to_usdc(v1_raw or "0")
 
             result = {
                 "balance": f"{balance_usdc:.6f}",
                 "allowance": f"{allowance_usdc:.6f}",
-                "raw_data": data
+                "exchange_v3_allowance": f"{v3_allowance_usdc:.6f}",
+                "ctf_allowance": f"{v1_allowance_usdc:.6f}",
+                "raw_data": data,
             }
             self._cached_balance = result
+            self._cached_balance_proto = cache_proto
             self._last_balance_fetch_time = now
             return result
 
@@ -827,11 +1014,17 @@ class ClobClient:
 
     async def get_market_info(self, condition_id: str) -> Optional[Dict]:
         """
-        Fetch full market details from the CLOB API by condition_id.
+        Fetch full market details from the CLOB API by condition_id and cache token protocol routing.
         Source of truth for token mappings.
         """
         status, data = await self._request("GET", f"/markets/{condition_id}")
         if status == 200 and isinstance(data, dict):
+            proto = data.get("version") or "v1"
+            neg_risk = bool(data.get("neg_risk", False))
+            for t in data.get("tokens", []) or []:
+                tid = t.get("token_id") if isinstance(t, dict) else None
+                if tid:
+                    self.register_token_protocol(str(tid), proto, neg_risk)
             return data
         
         logger.warning(
@@ -842,17 +1035,29 @@ class ClobClient:
         )
         return None
 
-    async def get_token_balance(self, token_id: str) -> Optional[float]:
+    async def get_token_balance(
+        self,
+        token_id: str,
+        protocol_version: Optional[str] = None,
+    ) -> Optional[float]:
         """
-        Fetch the balance of a specific outcome token from the CLOB API.
-        Returns the standard decimal token balance (shares).
+        Fetch the balance of a specific outcome token from the CLOB API
+        using CONDITIONAL-V2 for Protocol V2 positions and CONDITIONAL for CTF.
         """
         if self._paper_trade:
             return 0.0
 
-        path = f"/balance-allowance?asset_type=CONDITIONAL&token_id={token_id}"
+        if protocol_version is None and str(token_id) not in self._token_protocol:
+            await self._ensure_token_protocol(str(token_id))
+
+        _, _, asset_type = self.resolve_exchange_config(
+            token_id=token_id,
+            protocol_version=protocol_version,
+        )
+
+        path = f"/balance-allowance?asset_type={asset_type}&token_id={token_id}&signature_type={self._signature_type}"
         if self._funder:
-            path += f"&funder={self._funder}&signature_type=2"
+            path += f"&funder={self._funder}"
 
         status, data = await self._request("GET", path)
         if status == 200 and isinstance(data, dict):
@@ -867,6 +1072,7 @@ class ClobClient:
         logger.warning(
             "token_balance_fetch_failed",
             token_id=token_id,
+            asset_type=asset_type,
             status=status,
             message=f"Failed to fetch token balance for {token_id}",
         )

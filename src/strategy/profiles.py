@@ -2956,6 +2956,15 @@ class ProfileManager:
             dist_bps = float(market.get("underlying_distance_bps", 0.0))
             bs_prob = float(market.get("bs_implied_probability", 0.5))
             vol_5m = float(market.get("underlying_realized_vol_5m") or market.get("realized_vol_5m") or 0.0)
+            market_trend_side = market.get("target_side")
+            if market_trend_side and side != market_trend_side:
+                ask_depth_1c = float(market.get("opposing_ask_depth_usd_1c", 0.0))
+                depth_5c = float(market.get("opposing_depth_usd_5c", 0.0))
+                slippage_bps = float(market.get("opposing_sim_slippage_bps", 0.0))
+            else:
+                ask_depth_1c = float(market.get("ask_depth_usd_1c", 0.0))
+                depth_5c = float(market.get("depth_usd_5c", 0.0))
+                slippage_bps = float(market.get("sim_slippage_bps_at_target", 0.0))
 
             from unittest.mock import MagicMock, AsyncMock
             func = getattr(self.position_mgr, "open_profile_position", None)
@@ -2982,7 +2991,10 @@ class ProfileManager:
                     streak_depth=streak_depth,
                     underlying_distance_bps=dist_bps,
                     bs_implied_probability=bs_prob,
-                    realized_vol_5m=vol_5m
+                    realized_vol_5m=vol_5m,
+                    ask_depth_usd_1c=ask_depth_1c,
+                    depth_usd_5c=depth_5c,
+                    sim_slippage_bps=slippage_bps,
                 )
             else:
                 await self.position_mgr.open_profile_position(
@@ -3008,7 +3020,10 @@ class ProfileManager:
                     custom_notes=json.dumps(extra_notes) if extra_notes else None,
                     underlying_distance_bps=dist_bps,
                     bs_implied_probability=bs_prob,
-                    realized_vol_5m=vol_5m
+                    realized_vol_5m=vol_5m,
+                    ask_depth_usd_1c=ask_depth_1c,
+                    depth_usd_5c=depth_5c,
+                    sim_slippage_bps=slippage_bps,
                 )
         except Exception as e:
 

@@ -52,25 +52,27 @@ async def check_proxy_balance():
         
         print(f"  Signer Address (EOA):   {l1.address}")
         print(f"  Funder Address (Proxy): {config.poly_address}")
-        print("  Querying CLOB API for USDC (Asset ID: 215)...")
-        
+        print("  Querying CLOB API for pUSD / COLLATERAL & ExchangeV3 (Protocol V2) allowance...")
+
         # Sync server time first to avoid auth errors
         await l2.sync_server_time()
-        
-        balance_data = await client.get_account_balance()
-        
+
+        balance_data = await client.get_account_balance(protocol_version="v2")
+
         if balance_data:
             balance = balance_data.get('balance', '0.00')
             allowance = balance_data.get('allowance', '0.00')
-            
-            print(f"\n  [✔] USDC Balance:    ${float(balance):.2f}")
-            print(f"  [✔] USDC Allowance:  ${float(allowance):.2f}")
-            
+            ctf_allowance = balance_data.get('ctf_allowance', '0.00')
+
+            print(f"\n  [✔] Collateral Balance:     ${float(balance):.2f}")
+            print(f"  [✔] ExchangeV3 (V2) Allow:  ${float(allowance):.2f}")
+            print(f"  [✔] CTF Exchange (V1) Allow:${float(ctf_allowance):.2f}")
+
             if float(balance) < 1.0:
                 print("\n  [!] WARNING: Your balance is below $1.00. Deposits required for live trading.")
-            
+
             if float(allowance) < 1.0:
-                print("  [!] WARNING: USDC allowance is low. You must 'Approve' USDC on Polymarket.")
+                print("  [!] WARNING: ExchangeV3 (Protocol V2) allowance is low. Approve pUSD for ExchangeV3 before live V2 trading.")
         else:
             print("\n  [✘] FAILED: Could not retrieve balance. Verify your API credentials in .env.")
 
