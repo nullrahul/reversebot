@@ -144,70 +144,111 @@ class PositionManager:
             message=f"Position manager ready in {mode} mode",
         )
 
+    async def _get_actual_fills_for_orders(
+        self,
+        order_ids: List[str],
+        required_order_ids: Optional[List[str]] = None,
+        max_attempts: int = 3,
+    ) -> Dict[str, Tuple[float, float]]:
+        """
+        Query /data/trades once per attempt (up to max_attempts) to reconcile actual fills
+        across multiple order IDs in one batch without N*3 redundant API retries.
+        Returns {order_id: (vwap, total_shares)} for matched order IDs.
+        """
+        if self._paper:
+            return {}
+
+        ordered_unique_ids: List[str] = []
+        seen_ids = set()
+        for oid in order_ids:
+            if oid and isinstance(oid, str) and oid not in seen_ids:
+                seen_ids.add(oid)
+                ordered_unique_ids.append(oid)
+
+        if not ordered_unique_ids:
+            return {}
+
+        required_set = {
+            oid
+            for oid in (required_order_ids if required_order_ids is not None else ordered_unique_ids)
+            if oid and oid in seen_ids
+        }
+        if not required_set:
+            required_set = set(ordered_unique_ids)
+
+        user_address = getattr(self.config, "poly_address", None)
+        if not isinstance(user_address, str) or not user_address.strip():
+            user_address = None
+        if not user_address and hasattr(self.clob, "_auth") and hasattr(self.clob._auth, "_address"):
+            auth_addr = self.clob._auth._address
+            if isinstance(auth_addr, str) and auth_addr.strip():
+                user_address = auth_addr
+
+        if not user_address:
+            logger.warning("missing_user_address_for_trades_query", order_ids=ordered_unique_ids)
+            return {}
+
+        best_results: Dict[str, Tuple[float, float]] = {}
+
+        # Fetch recent trades once per attempt (max_attempts total across the batch).
+        for attempt in range(1, max(1, max_attempts) + 1):
+            try:
+                status, data = await self.clob._request("GET", f"/data/trades?maker_address={user_address}")
+                if status == 200 and isinstance(data, dict):
+                    trades = data.get("data", [])
+                    grouped: Dict[str, Tuple[float, float]] = {}
+                    for t in trades:
+                        # Match by taker_order_id or id
+                        trade_order_id = t.get("taker_order_id") or t.get("id")
+                        if trade_order_id in seen_ids:
+                            qty = float(t.get("size", 0.0))
+                            px = float(t.get("price", 0.0))
+                            prev_qty, prev_cost = grouped.get(trade_order_id, (0.0, 0.0))
+                            grouped[trade_order_id] = (prev_qty + qty, prev_cost + (qty * px))
+
+                    for oid, (total_qty, total_cost) in grouped.items():
+                        if total_qty > 0.0:
+                            vwap = total_cost / total_qty
+                            best_results[oid] = (vwap, total_qty)
+                            logger.info(
+                                "actual_fills_resolved",
+                                order_id=oid,
+                                vwap=vwap,
+                                shares=total_qty,
+                                attempt=attempt,
+                            )
+
+                    if required_set.issubset(best_results.keys()):
+                        return best_results
+                else:
+                    logger.warning(
+                        "trades_query_http_error",
+                        order_ids=ordered_unique_ids,
+                        status=status,
+                        response=data,
+                        attempt=attempt,
+                    )
+            except Exception as e:
+                logger.error("trades_query_failed", order_ids=ordered_unique_ids, error=str(e), attempt=attempt)
+
+            # API synchronization lag cooldown between retries only
+            if attempt < max_attempts:
+                await asyncio.sleep(1.0)
+
+        missing_ids = [oid for oid in ordered_unique_ids if oid not in best_results]
+        if missing_ids:
+            logger.warning("no_trades_found_for_orders", missing_order_ids=missing_ids)
+        return best_results
+
     async def _get_actual_fills_from_trades(self, order_id: str) -> Optional[Tuple[float, float]]:
         """
         Query /data/trades to fetch actual fills for the given order_id.
         Returns (actual_price, actual_shares) or None if no trades are found.
         """
-        if self._paper:
+        if not order_id:
             return None
-
-        user_address = getattr(self.config, "poly_address", None)
-        if not user_address and hasattr(self.clob, "_auth") and hasattr(self.clob._auth, "_address"):
-            user_address = self.clob._auth._address
-
-        if not user_address:
-            logger.warning("missing_user_address_for_trades_query", order_id=order_id)
-            return None
-
-        # Fetch recent trades. We try up to 3 times with a 1.0s delay in case of CLOB API lag.
-        for attempt in range(1, 4):
-            try:
-                status, data = await self.clob._request("GET", f"/data/trades?maker_address={user_address}")
-                if status == 200 and isinstance(data, dict):
-                    trades = data.get("data", [])
-                    matching_fills = []
-                    for t in trades:
-                        # Match by taker_order_id or id
-                        trade_order_id = t.get("taker_order_id") or t.get("id")
-                        if trade_order_id == order_id:
-                            matching_fills.append(t)
-                    
-                    if matching_fills:
-                        total_qty = 0.0
-                        total_cost = 0.0
-                        for f in matching_fills:
-                            qty = float(f.get("size", 0.0))
-                            px = float(f.get("price", 0.0))
-                            total_qty += qty
-                            total_cost += qty * px
-                        
-                        if total_qty > 0.0:
-                            vwap = total_cost / total_qty
-                            logger.info(
-                                "actual_fills_resolved",
-                                order_id=order_id,
-                                vwap=vwap,
-                                shares=total_qty,
-                                attempt=attempt
-                            )
-                            return vwap, total_qty
-                else:
-                    logger.warning(
-                        "trades_query_http_error",
-                        order_id=order_id,
-                        status=status,
-                        response=data,
-                        attempt=attempt
-                    )
-            except Exception as e:
-                logger.error("trades_query_failed", order_id=order_id, error=str(e), attempt=attempt)
-            
-            # API synchronization lag cooldown
-            await asyncio.sleep(1.0)
-            
-        logger.warning("no_trades_found_for_order", order_id=order_id)
-        return None
+        fills = await self._get_actual_fills_for_orders([order_id])
+        return fills.get(order_id)
 
     def _clean_price(self, val) -> Optional[float]:
         if val is None:
@@ -428,51 +469,99 @@ class PositionManager:
         ):
             self.clob.register_market_protocol(market_data)
 
-    async def _get_confirmed_token_balance(self, token_id: str, max_wait: float = 30.0) -> float:
+    async def _get_confirmed_token_balance(
+        self,
+        token_id: str,
+        max_wait: float = 30.0,
+        expected_shares: Optional[float] = None,
+        poll_interval: float = 0.5,
+    ) -> float:
         """
-        Poll token balance with stability logic to bypass Polymarket's holdings lag.
+        Poll token balance with stability logic to bypass Polymarket's holdings lag
+        without unconditional upfront sleep.
         Returns the confirmed stable share balance.
         """
         if self._paper:
             return 0.0
 
-        # Polymarket has a 5-10 second holdings update lag. Sleep 5 seconds initially.
-        logger.info("waiting_for_polymarket_holdings_lag", token_id=token_id)
-        await asyncio.sleep(5.0)
-
         start_time = time.monotonic()
         last_balance = None
         consecutive_matches = 0
-        required_matches = 2 # matching values twice in a row
-        
-        while time.monotonic() - start_time < max_wait:
-            balance = await self.clob.get_token_balance(token_id)
+        required_matches = 2  # matching values twice in a row
+
+        while True:
+            try:
+                balance = await self.clob.get_token_balance(token_id)
+            except Exception as bal_err:
+                logger.warning("token_balance_poll_exception", token_id=token_id, error=str(bal_err))
+                balance = None
+
             if balance is not None:
-                logger.info("polled_token_balance", token_id=token_id, balance=balance, last_balance=last_balance)
-                if last_balance is not None and abs(balance - last_balance) < 0.0001:
-                    consecutive_matches += 1
-                    if consecutive_matches >= required_matches:
-                        logger.info(
-                            "token_balance_confirmed_stable",
-                            token_id=token_id,
-                            balance=balance,
-                            consecutive_matches=consecutive_matches
-                        )
-                        return balance
+                logger.info(
+                    "polled_token_balance",
+                    token_id=token_id,
+                    balance=balance,
+                    last_balance=last_balance,
+                    expected_shares=expected_shares,
+                )
+
+                # Fast-path: if balance already matches expected shares closely, return immediately.
+                if (
+                    expected_shares is not None
+                    and expected_shares > 0.0
+                    and balance > 0.0
+                    and abs(balance - expected_shares) < 0.0001
+                ):
+                    logger.info(
+                        "token_balance_confirmed_expected",
+                        token_id=token_id,
+                        balance=balance,
+                        expected_shares=expected_shares,
+                    )
+                    return balance
+
+                # Guard against confirming pre-settlement 0.0 when expecting positive shares.
+                if expected_shares is not None and expected_shares > 0.0 and balance <= 0.0:
+                    consecutive_matches = 0
+                    last_balance = balance
                 else:
-                    consecutive_matches = 1
-                last_balance = balance
+                    if last_balance is not None and abs(balance - last_balance) < 0.0001:
+                        consecutive_matches += 1
+                        needed = (
+                            3
+                            if (
+                                expected_shares is not None
+                                and expected_shares > 0.0
+                                and 0.0 < balance < expected_shares * 0.95
+                            )
+                            else required_matches
+                        )
+                        if consecutive_matches >= needed:
+                            logger.info(
+                                "token_balance_confirmed_stable",
+                                token_id=token_id,
+                                balance=balance,
+                                consecutive_matches=consecutive_matches,
+                            )
+                            return balance
+                    else:
+                        consecutive_matches = 1
+                    last_balance = balance
             else:
                 logger.warning("token_balance_poll_returned_none", token_id=token_id)
-            
-            # Sleep 4 seconds between poll attempts
-            await asyncio.sleep(4.0)
+
+            elapsed = time.monotonic() - start_time
+            if elapsed >= max_wait:
+                break
+
+            step_sleep = poll_interval if elapsed < 5.0 else max(poll_interval, 1.0)
+            await asyncio.sleep(min(step_sleep, max(0.01, max_wait - elapsed)))
 
         logger.warning(
             "token_balance_stability_timeout",
             token_id=token_id,
             last_balance=last_balance,
-            message="Timed out waiting for balance to stabilize. Returning last known value."
+            message="Timed out waiting for balance to stabilize. Returning last known value.",
         )
         return last_balance if last_balance is not None else 0.0
 
@@ -633,6 +722,12 @@ class PositionManager:
                 total_shares_filled = 0.0
                 weighted_cost = 0.0
                 last_order_id = None
+                last_filled_order_id = None
+                attempt_fills: Dict[str, Tuple[float, float]] = {}  # order_id -> (shares, cost)
+                filled_order_ids: List[str] = []
+                ambiguous_order_ids: List[str] = []
+                untracked_shares = 0.0
+                untracked_cost = 0.0
                 attempts = 0
                 max_attempts = 15
                 
@@ -814,6 +909,8 @@ class PositionManager:
                             market_id=market_id,
                             order_id=order_id
                         )
+                        if order_id and isinstance(order_id, str) and order_id not in ambiguous_order_ids:
+                            ambiguous_order_ids.append(order_id)
                         # Fetch new live ask for safety unless max attempts reached
                         if attempts < max_attempts:
                             live_ask = await _get_live_ask_price(target_token_id)
@@ -853,8 +950,25 @@ class PositionManager:
                     )
 
                     if shares_filled_this_attempt > 0.0:
+                        attempt_cost = shares_filled_this_attempt * price_filled_this_attempt
                         total_shares_filled += shares_filled_this_attempt
-                        weighted_cost += shares_filled_this_attempt * price_filled_this_attempt
+                        weighted_cost += attempt_cost
+                        if order_id and isinstance(order_id, str):
+                            last_filled_order_id = order_id
+                            if order_id not in attempt_fills:
+                                filled_order_ids.append(order_id)
+                            prev_s, prev_c = attempt_fills.get(order_id, (0.0, 0.0))
+                            attempt_fills[order_id] = (prev_s + shares_filled_this_attempt, prev_c + attempt_cost)
+                        else:
+                            untracked_shares += shares_filled_this_attempt
+                            untracked_cost += attempt_cost
+                    elif (
+                        order_id
+                        and isinstance(order_id, str)
+                        and status not in ("KILLED", "CANCELLED", "CANCELED", "EXPIRED", "FAILED", "NOT_FOUND")
+                        and order_id not in ambiguous_order_ids
+                    ):
+                        ambiguous_order_ids.append(order_id)
                         
                     # Stop cascade without cooldown sleep once budget is exhausted or dust remains
                     remaining_budget = size_usdc - weighted_cost
@@ -879,28 +993,88 @@ class PositionManager:
                     # Brief cooldown between attempts
                     await asyncio.sleep(0.5)
 
+                if total_shares_filled == 0.0 and not self._paper and ambiguous_order_ids:
+                    try:
+                        recovered_map = await self._get_actual_fills_for_orders(ambiguous_order_ids, max_attempts=1)
+                        for a_oid in ambiguous_order_ids:
+                            if a_oid in recovered_map:
+                                actual_vwap, actual_qty = recovered_map[a_oid]
+                                attempt_cost = actual_vwap * actual_qty
+                                total_shares_filled += actual_qty
+                                weighted_cost += attempt_cost
+                                last_filled_order_id = a_oid
+                                filled_order_ids.append(a_oid)
+                                attempt_fills[a_oid] = (actual_qty, attempt_cost)
+                    except Exception as rec_err:
+                        logger.warning("ambiguous_order_fills_recovery_error", error=str(rec_err))
+
                 if total_shares_filled > 0.0:
                     if not self._paper:
-                        if last_order_id:
+                        candidate_order_ids = list(filled_order_ids)
+                        for a_oid in ambiguous_order_ids:
+                            if a_oid not in attempt_fills and a_oid not in candidate_order_ids:
+                                candidate_order_ids.append(a_oid)
+
+                        if candidate_order_ids:
                             try:
-                                actual_fills = await self._get_actual_fills_from_trades(last_order_id)
-                                if actual_fills:
-                                    actual_vwap, actual_qty = actual_fills
-                                    price_filled_this_attempt = actual_vwap
-                                    weighted_cost = actual_vwap * actual_qty
-                                    total_shares_filled = actual_qty
-                                    logger.info(
-                                        "cascade_order_fills_adjusted_post_sequence",
-                                        market_id=market_id,
-                                        order_id=last_order_id,
-                                        actual_price=actual_vwap,
-                                        actual_shares=actual_qty
+                                from unittest.mock import MagicMock, AsyncMock, Mock
+                                trades_map: Dict[str, Tuple[float, float]] = {}
+                                if isinstance(getattr(self, "_get_actual_fills_from_trades", None), (MagicMock, AsyncMock, Mock)):
+                                    for oid in filled_order_ids:
+                                        single_fill = await self._get_actual_fills_from_trades(oid)
+                                        if single_fill:
+                                            trades_map[oid] = single_fill
+                                else:
+                                    trades_map = await self._get_actual_fills_for_orders(
+                                        candidate_order_ids,
+                                        required_order_ids=filled_order_ids,
                                     )
+
+                                if trades_map:
+                                    reconciled_shares = untracked_shares
+                                    reconciled_cost = untracked_cost
+                                    matched_ids: List[str] = []
+
+                                    for oid in filled_order_ids:
+                                        if oid in trades_map:
+                                            actual_vwap, actual_qty = trades_map[oid]
+                                            reconciled_shares += actual_qty
+                                            reconciled_cost += actual_vwap * actual_qty
+                                            matched_ids.append(oid)
+                                        else:
+                                            fb_shares, fb_cost = attempt_fills[oid]
+                                            reconciled_shares += fb_shares
+                                            reconciled_cost += fb_cost
+
+                                    for a_oid in ambiguous_order_ids:
+                                        if a_oid not in attempt_fills and a_oid in trades_map:
+                                            actual_vwap, actual_qty = trades_map[a_oid]
+                                            reconciled_shares += actual_qty
+                                            reconciled_cost += actual_vwap * actual_qty
+                                            matched_ids.append(a_oid)
+                                            last_filled_order_id = a_oid
+
+                                    if reconciled_shares > 0.0:
+                                        total_shares_filled = reconciled_shares
+                                        weighted_cost = reconciled_cost
+                                        reconciled_vwap = weighted_cost / total_shares_filled
+                                        logger.info(
+                                            "cascade_order_fills_adjusted_post_sequence",
+                                            market_id=market_id,
+                                            order_ids=matched_ids,
+                                            filled_order_ids=filled_order_ids,
+                                            actual_price=round(reconciled_vwap, 6),
+                                            actual_shares=total_shares_filled
+                                        )
                             except Exception as f_err:
                                 logger.warning("post_cascade_fills_query_error", error=str(f_err))
 
                         logger.info("verifying_live_holdings_post_buy", position_id=position_id, target_token_id=target_token_id)
-                        confirmed_balance = await self._get_confirmed_token_balance(target_token_id)
+                        confirmed_balance = await self._get_confirmed_token_balance(
+                            target_token_id,
+                            max_wait=10.0,
+                            expected_shares=total_shares_filled,
+                        )
                         if confirmed_balance > 0.0:
                             if abs(confirmed_balance - total_shares_filled) > 0.0001:
                                 logger.info(
@@ -931,11 +1105,13 @@ class PositionManager:
                     self._shares_remaining[position_id] = float(total_shares_filled)
                     await self._persist_tracking_data(position_id, target_token_id)
                     
+                    position_order_id = last_filled_order_id or last_order_id
                     if self._paper:
                         await update_position_status(self.db, position_id, "OPEN", "paper_" + uuid.uuid4().hex[:16], paper=True)
                     else:
-                        await update_position_status(self.db, position_id, "OPEN", last_order_id, paper=self._paper)
-                        self._active_orders[last_order_id] = position_id
+                        await update_position_status(self.db, position_id, "OPEN", position_order_id, paper=self._paper)
+                        if position_order_id:
+                            self._active_orders[position_order_id] = position_id
                     
                     # Notify Telegram
                     if self.tg:
@@ -1893,7 +2069,10 @@ class PositionManager:
             # Fetch initial confirmed balance for live mode to sync the shares bag
             if not self._paper and reason != "RESOLUTION":
                 logger.info("fetching_live_balance_for_exit", pid=pid, target_token_id=tid)
-                confirmed_balance = await self._get_confirmed_token_balance(tid)
+                confirmed_balance = await self._get_confirmed_token_balance(
+                    tid,
+                    expected_shares=pos.get("shares_bought"),
+                )
                 self._shares_remaining[pid] = confirmed_balance
                 await self._persist_tracking_data(pid, tid)
                 

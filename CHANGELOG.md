@@ -1,5 +1,23 @@
 # RuFlo V3 Changelog & Strategic Guard History
 
+## [2026-12-03 11:59 IST] — Fix Multi-Attempt Cascade Partial-Fill Overwrite & Holdings Poll Lag (`position_mgr.py`)
+- **Timestamp**: 2026-12-03 11:59 IST
+- **Action Taken**:
+  - **Batch Multi-Order `/data/trades` Reconciliation (`src/strategy/position_mgr.py`)**:
+    - Added `PositionManager._get_actual_fills_for_orders` to query `GET /data/trades?maker_address=...` once per attempt (max 3 attempts across all order IDs, avoiding `N * 3` redundant retries and skipping sleep after the final attempt), validating string `user_address` to prevent spurious calls on unconfigured mock attributes. Kept `_get_actual_fills_from_trades(order_id)` delegating cleanly for single-order callers (`_close_position` and unit tests).
+    - Updated `PositionManager.open_position` to track `filled_order_ids`, `attempt_fills` (`order_id -> (shares, cost)`), `ambiguous_order_ids`, `last_filled_order_id`, and untracked fallback totals across the FAK cascade. Post-loop reconciliation now sums actual `/data/trades` VWAP and shares across ALL matched order IDs while preserving cascade-confirmed fills for any earlier order absent from `/data/trades`, and records `last_filled_order_id or last_order_id` on `OPEN` status / `_active_orders`.
+  - **Holdings Poll Lag Optimization (`src/strategy/position_mgr.py`)**:
+    - Updated `PositionManager._get_confirmed_token_balance(token_id, max_wait=30.0, expected_shares=None, poll_interval=0.5)` to eliminate the unconditional `5.0s` upfront sleep and `4.0s` per-poll delay.
+    - Added a fast-path returning immediately on the first poll when `expected_shares > 0` closely matches `balance > 0`, a zero-balance guard preventing pre-settlement `0.0` readings from falsely stabilizing when `expected_shares > 0`, a 3-read stability requirement when partial holdings (`< 95%` of `expected_shares`) appear, and adaptive `0.5s` (`< 5s`) / `1.0s` (`>= 5s`) polling. Wired `expected_shares=total_shares_filled` (`max_wait=10.0`) in `open_position` and `expected_shares=pos.get("shares_bought")` in `_close_position`.
+  - **Regression Tests (`tests/test_position_mgr.py`)**: Added 4 regression tests in `TestCascadeFillReconciliationAndBalanceFastPath` (`232 passed in 23.91s` across `./venv_local/bin/pytest -q --tb=short`, down from `49.18s`).
+- **The Problem**:
+  1. Multi-attempt FAK cascades accumulated `total_shares_filled` and `weighted_cost` across attempts, then overwrote both using only `_get_actual_fills_from_trades(last_order_id)` — wiping out earlier partial fills/VWAP (or querying a trailing `KILLED` order ID).
+  2. `_get_confirmed_token_balance` unconditionally slept `5.0s` before the first check and `4.0s` between reads (~`9s+` per live fill/exit), blocking `open_position` and delaying live `SELL` exits and `record_post_entry_spread`.
+- **The Root Cause**:
+  - `open_position` retained only a scalar `last_order_id` instead of per-attempt order fills, and `_get_confirmed_token_balance` lacked `expected_shares` awareness and zero-balance settlement protection, forcing blind upfront/inter-poll sleeps.
+- **The Solution**:
+  - Reconcile all cascade order fills in a single batched `/data/trades` pass without discarding unreturned earlier fills, and replace blind `5.0s + 4.0s` polling with immediate expected-balance fast-pathing, zero-balance guard, and `0.5s`/`1.0s` adaptive polling. Polymarket fee math (`FEE_MULTIPLIER = 1.0` and `0.98` in Kelly/TP exits), Protocol V2 routing, and `clob.place_order` arguments were left untouched.
+
 ## [2026-12-02 20:22 IST] — Fix Inverted REST Orderbook Sorting ($0.999 Trap) & Upgrade Polymarket Protocol V2 (ExchangeV3) Support
 - **Timestamp**: 2026-12-02 20:22 IST
 - **Action Taken**:

@@ -1462,3 +1462,217 @@ class TestTakeProfitAndHoldingsPolling:
         assert pid not in mgr.open_probability_sl_positions
         assert pid not in mgr._prob_sl_first_dip
 
+
+class TestCascadeFillReconciliationAndBalanceFastPath:
+
+    @pytest.mark.asyncio
+    async def test_cascade_multi_attempt_trades_reconciliation_combines_all_orders(self, db):
+        """Post-cascade /data/trades reconciliation must combine ALL filled order IDs in one batch query."""
+        from unittest.mock import patch
+
+        market = {
+            "market_id": "0xcascade_reconcile",
+            "question": "Will BTC Up or Down - 5 Minutes?",
+            "category": "Crypto",
+            "yes_price": 0.40,
+            "no_price": 0.60,
+            "yes_volume_24h": 1000.0,
+            "total_volume": 5000.0,
+            "closes_at": int(time.time()) + 86400,
+            "last_scanned_at": int(time.time()),
+            "is_flagged": 0,
+            "flag_reason": None,
+            "last_seen_above_threshold": None,
+            "consecutive_cycles_above": 0,
+        }
+        await upsert_market(db, market)
+
+        config = _mock_config(paper_trade=False, poly_address="0xtrader")
+        clob = AsyncMock()
+        clob.is_paper = False
+        clob.get_account_balance = AsyncMock(return_value={"balance": "100.0", "allowance": "100.0"})
+        clob.place_order = AsyncMock(side_effect=[
+            {"orderID": "ord_1", "status": "MATCHED", "sizeMatched": "10.0", "price": "0.40"},
+            {"orderID": "ord_2", "status": "KILLED", "sizeMatched": "0.0", "price": "0.42"},
+            {"orderID": "ord_3", "status": "MATCHED", "sizeMatched": "15.0", "price": "0.45"},
+        ])
+        clob.get_token_balance = AsyncMock(return_value=25.0)
+        clob._request = AsyncMock(return_value=(200, {
+            "data": [
+                {"taker_order_id": "ord_1", "size": "10.0", "price": "0.39"},
+                {"taker_order_id": "ord_3", "size": "15.0", "price": "0.44"},
+            ]
+        }))
+
+        mgr = PositionManager(config, clob, db)
+        ws = MagicMock()
+        ws.get_best_ask = MagicMock(side_effect=[0.40, 0.42, 0.45])
+        mgr.ws = ws
+
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()):
+            success = await mgr.open_position(
+                market_id="0xcascade_reconcile",
+                target_token_id="yes_token",
+                entry_price=0.40,
+                size_usdc=11.5,
+                shares=28.0,
+                side="YES",
+            )
+
+        assert success is True
+        # Must query /data/trades once across all matched orders (no N*3 redundant queries)
+        assert clob._request.call_count == 1
+        positions = await get_open_positions(db, paper=False)
+        assert len(positions) == 1
+        assert positions[0]["shares_bought"] == 25.0
+        # Combined VWAP: (10 * 0.39 + 15 * 0.44) / 25 = 10.50 / 25 = 0.42
+        assert positions[0]["entry_price"] == 0.42
+        assert positions[0]["size_usdc"] == 10.5
+        assert positions[0]["order_id"] == "ord_3"
+
+    @pytest.mark.asyncio
+    async def test_cascade_multi_attempt_preserves_earlier_fill_when_missing_from_trades(self, db):
+        """If /data/trades only returns the latest order, earlier confirmed cascade fills must never be discarded."""
+        from unittest.mock import patch
+
+        market = {
+            "market_id": "0xcascade_preserve",
+            "question": "Will BTC Up or Down - 5 Minutes?",
+            "category": "Crypto",
+            "yes_price": 0.40,
+            "no_price": 0.60,
+            "yes_volume_24h": 1000.0,
+            "total_volume": 5000.0,
+            "closes_at": int(time.time()) + 86400,
+            "last_scanned_at": int(time.time()),
+            "is_flagged": 0,
+            "flag_reason": None,
+            "last_seen_above_threshold": None,
+            "consecutive_cycles_above": 0,
+        }
+        await upsert_market(db, market)
+
+        config = _mock_config(paper_trade=False, poly_address="0xtrader")
+        clob = AsyncMock()
+        clob.is_paper = False
+        clob.get_account_balance = AsyncMock(return_value={"balance": "100.0", "allowance": "100.0"})
+        clob.place_order = AsyncMock(side_effect=[
+            {"orderID": "ord_early", "status": "MATCHED", "sizeMatched": "10.0", "price": "0.40"},
+            {"orderID": "ord_late", "status": "MATCHED", "sizeMatched": "15.0", "price": "0.46"},
+        ])
+        clob.get_token_balance = AsyncMock(return_value=25.0)
+        # /data/trades omits ord_early and returns only ord_late
+        clob._request = AsyncMock(return_value=(200, {
+            "data": [
+                {"taker_order_id": "ord_late", "size": "15.0", "price": "0.45"},
+            ]
+        }))
+
+        mgr = PositionManager(config, clob, db)
+        ws = MagicMock()
+        ws.get_best_ask = MagicMock(side_effect=[0.40, 0.46, 0.46])
+        mgr.ws = ws
+
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()):
+            success = await mgr.open_position(
+                market_id="0xcascade_preserve",
+                target_token_id="yes_token",
+                entry_price=0.40,
+                size_usdc=12.0,
+                shares=30.0,
+                side="YES",
+            )
+
+        assert success is True
+        positions = await get_open_positions(db, paper=False)
+        assert len(positions) == 1
+        # Combined: ord_early (10 * 0.40 = 4.0) + ord_late (15 * 0.45 = 6.75) = 10.75 / 25 = 0.43
+        assert positions[0]["shares_bought"] == 25.0
+        assert positions[0]["entry_price"] == 0.43
+        assert positions[0]["size_usdc"] == 10.75
+
+    @pytest.mark.asyncio
+    async def test_cascade_trailing_killed_attempt_keeps_last_filled_order_id(self, db):
+        """If Attempt 1 fills and Attempt 2 is KILLED before abort, order_id must record the filled order."""
+        from unittest.mock import patch
+
+        market = {
+            "market_id": "0xcascade_last_filled_id",
+            "question": "Will BTC Up or Down - 5 Minutes?",
+            "category": "Crypto",
+            "yes_price": 0.50,
+            "no_price": 0.50,
+            "yes_volume_24h": 1000.0,
+            "total_volume": 5000.0,
+            "closes_at": int(time.time()) + 86400,
+            "last_scanned_at": int(time.time()),
+            "is_flagged": 0,
+            "flag_reason": None,
+            "last_seen_above_threshold": None,
+            "consecutive_cycles_above": 0,
+        }
+        await upsert_market(db, market)
+
+        config = _mock_config(paper_trade=False, poly_address="0xtrader")
+        clob = AsyncMock()
+        clob.is_paper = False
+        clob.get_account_balance = AsyncMock(return_value={"balance": "100.0", "allowance": "100.0"})
+        clob.place_order = AsyncMock(side_effect=[
+            {"orderID": "ord_filled_1", "status": "MATCHED", "sizeMatched": "12.0", "price": "0.50"},
+            {"orderID": "ord_killed_2", "status": "KILLED", "sizeMatched": "0.0", "price": "0.55"},
+        ])
+        clob.get_token_balance = AsyncMock(return_value=12.0)
+        clob._request = AsyncMock(return_value=(200, {
+            "data": [
+                {"taker_order_id": "ord_filled_1", "size": "12.0", "price": "0.50"},
+            ]
+        }))
+
+        mgr = PositionManager(config, clob, db)
+        ws = MagicMock()
+        ws.get_best_ask = MagicMock(side_effect=[0.50, 0.55, 0.99])
+        mgr.ws = ws
+
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()):
+            success = await mgr.open_position(
+                market_id="0xcascade_last_filled_id",
+                target_token_id="yes_token",
+                entry_price=0.50,
+                size_usdc=12.0,
+                shares=24.0,
+                side="YES",
+            )
+
+        assert success is True
+        positions = await get_open_positions(db, paper=False)
+        assert len(positions) == 1
+        assert positions[0]["order_id"] == "ord_filled_1"
+        assert positions[0]["shares_bought"] == 12.0
+
+    @pytest.mark.asyncio
+    async def test_get_confirmed_token_balance_fast_path_and_zero_guard(self, db):
+        """Fast-path returns immediately when expected_shares matches, while 0.0 never false-confirms."""
+        from unittest.mock import patch
+
+        config = _mock_config(paper_trade=False)
+        clob = _mock_clob()
+        mgr = PositionManager(config, clob, db)
+        mgr._paper = False
+
+        # Part A: immediate match with expected_shares -> 1 poll, 0 sleeps
+        clob.get_token_balance = AsyncMock(return_value=17.0)
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()) as sleep_mock:
+            bal = await mgr._get_confirmed_token_balance("tok_fast", max_wait=10.0, expected_shares=17.0)
+        assert bal == 17.0
+        assert clob.get_token_balance.call_count == 1
+        assert sleep_mock.call_count == 0
+
+        # Part B: repeated 0.0 during settlement lag must wait until positive shares settle
+        clob.get_token_balance = AsyncMock(side_effect=[0.0, 0.0, 0.0, 17.0])
+        with patch("src.strategy.position_mgr.asyncio.sleep", AsyncMock()) as sleep_mock:
+            bal_lag = await mgr._get_confirmed_token_balance("tok_lag", max_wait=10.0, expected_shares=17.0)
+        assert bal_lag == 17.0
+        assert clob.get_token_balance.call_count == 4
+        assert sleep_mock.call_count == 3
+
+
